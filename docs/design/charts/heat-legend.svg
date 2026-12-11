@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="76" height="12" viewBox="0 0 76 12"><defs>
+<pattern id="dot25" width="2" height="2" patternUnits="userSpaceOnUse"><rect width="1" height="1" fill="#000"/></pattern>
+<pattern id="checker50" width="2" height="2" patternUnits="userSpaceOnUse"><rect width="1" height="1" fill="#000"/><rect x="1" y="1" width="1" height="1" fill="#000"/></pattern>
+<pattern id="dot75" width="2" height="2" patternUnits="userSpaceOnUse"><rect width="2" height="2" fill="#000"/><rect x="1" y="1" width="1" height="1" fill="#fff"/></pattern>
+</defs><rect width="76" height="12" fill="#fff"/><g shape-rendering="crispEdges"><rect x="5" y="5" width="2" height="2" fill="#000"/><rect x="16" y="0" width="12" height="12" fill="url(#dot25)"/><rect x="32" y="0" width="12" height="12" fill="url(#checker50)"/><rect x="48" y="0" width="12" height="12" fill="url(#dot75)"/><rect x="64" y="0" width="12" height="12" fill="#000"/></g></svg>
