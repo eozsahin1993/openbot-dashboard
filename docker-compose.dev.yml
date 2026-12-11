@@ -1,0 +1,21 @@
+# A throwaway Postgres for development and tests: `npm run db:up`, `npm run db:down`.
+# It listens on localhost only and keeps no data after `down`.
+# Tests create and drop their own databases inside it.
+name: openbot-dashboard-dev
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    ports:
+      - "127.0.0.1:${DEV_POSTGRES_PORT:-55432}:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
