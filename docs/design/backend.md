@@ -39,6 +39,7 @@ migrations).
 | B22 | Device setup | Only MACs listed in the yaml get a key. Each setup call issues a new key. | Auto-register; pairing window |
 | B23 | Config vs DB | The yaml holds layout and devices. The DB holds data and runtime state. Hot reload. | Everything in the DB |
 | B24 | Page access | Open on the LAN by default, with an optional `VIEW_TOKEN` | Always require a login |
+| B25 | Panel refresh | Event-aware: every `/api/display` picks the next wake from the base interval, upcoming times in the data and quiet hours, clamped per device. The image for that wake is rendered ahead. | A fixed interval per device |
 
 ## Overview
 
@@ -117,6 +118,7 @@ create table app.widget_data (
   revision      bigint not null default 1,       -- +1 per content change; the ETag
   as_of         timestamptz,                     -- the writer's "data as of" time (B8)
   stale_after   interval,                        -- per-write override of the yaml value
+  next_update_at timestamptz,                    -- the writer's next planned push (B25)
   created_at    timestamptz not null default now(),
   changed_at    timestamptz not null default now(),  -- last content change
   written_at    timestamptz not null default now()   -- last accepted write, no-ops too (the heartbeat)
@@ -372,6 +374,7 @@ type WidgetWrite = {
   payload: Payload;        // validated by that kind and version's schema
   stale_after?: Duration;  // overrides the yaml value for this write
   as_of?: DateTime;        // an older as_of than the stored one → 409 out_of_order (B8)
+  next_update_at?: DateTime; // when the writer plans its next push; panels wake just after (B25)
   actor?: string;          // ≤ 64 characters, self-reported: agent or routine name (B3)
 };
 type Duration = string;    // "90s" | "15m" | "2h" | "1d": /^\d+[smhd]$/, the same format as the yaml
@@ -854,9 +857,9 @@ time-based state runs on timers:
 - **Browsers.** Every 60 s the SSE hub reads
   `select key, written_at from app.widget_data where written_at > $last_tick` (a tiny
   table). It sends `seen` to the tabs showing those keys.
-- **Device screens.** Every 5 minutes the render scheduler re-evaluates the age labels and
-  stale flags. They are part of the input hash, so a screen re-renders only when a label's
-  text actually changes.
+- **Device screens.** Panel text uses absolute times only, so there are no ticking
+  labels. Stale flips and other time-based changes are known in advance, and the wake
+  planner renders ahead for them (§8.3).
 
 A tab whose socket buffer passes 1 MB is dropped. It reconnects and gets a snapshot. On
 shutdown the hub ends every stream, because the scaffold's drain would otherwise wait out
@@ -1102,8 +1105,8 @@ interface Renderer { render(input: RenderInput): Promise<RenderResult>; }
 - **What the input hash covers:**
   - the renderer version and the screen's config, including layout, widgets and palette;
   - for each slot, the key, `revision` and stale state;
-  - the **text of the age label** (coarse steps such as "<1h", "2h", "1d"; the exact steps
-    come from the e-ink design), not the clock;
+  - the "as of HH:MM" stamp (§8.3); panel text has no relative times, so nothing else
+    depends on the clock;
   - the date if the screen shows one;
   - the device profile.
 - **Caching in two levels.** The input hash skips Chromium when nothing visible changed.
@@ -1202,14 +1205,80 @@ Other rules:
 - **Unknown or invalid token.** The hosted API answers
   `{"status": 500, "error": "Device not found", "reset_firmware": true}` [Screens]. We
   send the same **with `reset_firmware: false`**, so a misconfiguration never wipes a
-  panel. M3 checks the firmware's behavior (HTTP code, retry timing) with the curl
-  simulator.
+  panel. But the firmware fast-polls after a 202 or 500 (§8.3). So when the `ID` matches
+  a known device, we answer `status: 0` with a "re-pair this panel" image and a long
+  `refresh_rate` instead. M3 checks this with the curl simulator.
 - **Setup (B22).** Only MACs listed under `devices:` in the yaml get a key. Each
   `/api/setup` call issues a new key and invalidates the old one. Unknown MACs are logged
   by `friendly_id` with a hint to add them.
   - The alternative is a pairing window: setup is accepted only for N minutes after
     `cli device pair <name>`. That is stricter against a LAN host faking a MAC, at the
     cost of one more step.
+
+### 8.3 Event-aware refresh (B25, M6)
+
+`/api/display` returns `refresh_rate` on every call, so the server chooses each panel's
+next wake rather than using a fixed interval. M3 returns the base interval through the
+same function. M6 adds the rest, alongside quiet hours.
+
+**Inputs:**
+
+- **The base interval:** the device's `refresh`, default 900 s.
+- **Upcoming times from the data on the device's screen:**
+  - agenda event starts, minus `lead` (default 5 minutes);
+  - reminder `due` times;
+  - stale flips (`written_at + stale_after`);
+  - midnight, if the screen shows the date;
+  - a widget's `next_update_at` plus about 2 minutes, so the new push has landed and been
+    rendered.
+- **Quiet hours:** inside them, sleep until they end.
+- **Floor and ceiling per device:**
+  - The floor is 300 s on battery and 60 s on USB (`power`).
+  - The ceiling is the base interval, or the length of quiet hours while inside them.
+
+**The rule:**
+
+```text
+next_wake = clamp(min(now + base, earliest upcoming time > now), now + floor, now + ceiling)
+```
+
+The render scheduler makes sure the image for `next_wake` exists before then. It renders
+about 30 s ahead when the screen's input at that moment differs from the cached image. So
+the panel never wakes into a render.
+
+**Design rules that follow:**
+
+- **Absolute times only on the panel.** Write "09:30" or "due 18:00", never "in 12 min"
+  or "2h ago". An image stays up for a whole interval, and relative text goes wrong while
+  it hangs there. The per-widget freshness label on the panel becomes "updated 07:05".
+  The live browser page may keep relative times.
+- **Every screen shows an "as of HH:MM" stamp** with the render time.
+  - A screen re-renders when something visible changes, or when its stamp would be more
+    than 1 hour old. So a quiet screen costs one extra redraw an hour.
+  - A stamp much older than that means the panel itself has stopped checking in.
+    `data.device_checkins` shows when, and an OpenBot routine can alert on it.
+- **Urgent alerts go to the phone through OpenBot messaging, not to the panel.** A
+  sleeping panel can't be woken, so the dashboard sends no notifications of its own.
+
+**Firmware limits**, from the firmware source and [BYOS], checked 2026-12-10:
+
+- **No clamp.** `RefreshInterval::applyServerRate` stores the value as given
+  ([refresh_interval.cpp](https://github.com/usetrmnl/trmnl-firmware/blob/main/lib/trmnl/src/refresh_interval.cpp)). Our floor is the only floor.
+  - 0 means wake at once, and a string is read as 0 [BYOS].
+  - The value is an unsigned 32-bit count of seconds.
+- **The value persists.** It is saved in flash and reused until the next successful
+  response replaces it.
+- **The firmware picks its own interval on failures** (same file):
+  - an API error: 300 s;
+  - a Wi-Fi failure: 300 s, then 900 s after 12 tries;
+  - status 202 or 500: fast polling at 5 s for the first 50 tries, then 60 s, 900 s and
+    3600 s.
+
+  So we answer `status: 0` whenever we can.
+- **"5 minutes to 24 hours" is the hosted service's setting** ([how it works](https://docs.trmnl.com/go/how-it-works)),
+  not a firmware limit.
+- **There is no "wake at a time" option.** We send `target − now`. The deep-sleep timer
+  isn't precise, so long sleeps (quiet hours) aim a few minutes early.
 
 ## 9. Config
 
@@ -1249,7 +1318,9 @@ type DashboardConfig = {
     format?: "png" | "bmp";                  // default "png"
     screen: string;                          // M6: or playlist
     refresh?: Duration;                      // default defaults.refresh (15m) → refresh_rate 900
-    quiet_hours?: { from: string; to: string; refresh: Duration };  // M6
+    quiet_hours?: { from: string; to: string };  // M6: the panel sleeps until `to` (B25)
+    power?: "battery" | "usb";              // default battery: floor 300 s; usb: floor 60 s
+    lead?: Duration;                         // default 5m: wake this long before an event
   }>;
   query?: { schemas?: string[]; max_rows?: number; statement_timeout?: Duration; samples?: boolean };
   retention?: { history?: Duration; rules?: { keys: string; keep: Duration }[] };
