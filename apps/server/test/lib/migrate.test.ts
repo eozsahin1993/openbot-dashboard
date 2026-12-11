@@ -2,8 +2,8 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { MigrationError, migrate } from "../src/migrate.ts";
-import { createTestDatabase, type TestDatabase } from "./helpers/db.ts";
+import { MigrationError, migrate } from "../../src/lib/migrate.ts";
+import { createTestDatabase, type TestDatabase } from "../helpers/db.ts";
 
 let db: TestDatabase;
 let dir: string;

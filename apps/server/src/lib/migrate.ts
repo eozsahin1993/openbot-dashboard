@@ -2,10 +2,10 @@ import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Sql } from "./db.ts";
+import type { Sql } from "postgres";
 
-/** The repo's migrations folder. It sits next to both src/ and dist/. */
-export const MIGRATIONS_DIR = fileURLToPath(new URL("../migrations/", import.meta.url));
+/** The server's migrations folder: two levels up from both src/lib/ and dist/lib/. */
+export const MIGRATIONS_DIR = fileURLToPath(new URL("../../migrations/", import.meta.url));
 
 const FILE_NAME = /^(\d{4})_[a-z0-9_]+\.sql$/;
 

@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
-import postgres from "postgres";
-import type { Sql } from "../../src/db.ts";
+import postgres, { type Sql } from "postgres";
 
 /** The server tests run against. `npm run db:up` starts one at this default address. */
 export const TEST_DATABASE_URL =

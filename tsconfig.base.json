@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json.schemastore.org/tsconfig",
   "compilerOptions": {
     "target": "es2024",
     "lib": ["es2024"],
@@ -16,8 +17,6 @@
     "erasableSyntaxOnly": true,
     "rewriteRelativeImportExtensions": true,
     "resolveJsonModule": true,
-    "skipLibCheck": true,
-    "noEmit": true
-  },
-  "include": ["src", "test", "vitest.config.ts"]
+    "skipLibCheck": true
+  }
 }
