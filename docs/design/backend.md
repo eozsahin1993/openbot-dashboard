@@ -8,8 +8,8 @@
 
 This document covers M1 (data and ingest), M4 (MCP) and M5 (query widgets) in detail. For
 M2 (page events) and M3 (renderer and TRMNL BYOS) it fixes only the contracts. It builds on
-[PLAN.md](../PLAN.md) and the scaffold from M0 (Hono, postgres.js, zod, plain SQL
-migrations).
+[PLAN.md](../PLAN.md) and the M0 scaffold: Fastify, postgres.js, zod, pino and plain SQL
+migrations.
 
 ## Decisions at a glance
 
@@ -75,6 +75,46 @@ flowchart LR
   from `psql` or a second app instance causes the same updates.
 - **Devices only read the render cache.** A poll never waits for Chromium, except on a
   cache miss.
+
+### HTTP layer (Fastify)
+
+Versions were checked on npm on 2026-12-10.
+
+- **[Fastify](https://github.com/fastify/fastify) 5** (5.12.8).
+  - Each area is an **encapsulated plugin** under its own prefix: widgets API, dashboard
+    API, MCP, BYOS, page and SSE.
+  - Shared services (`sql`, the change bus, `WidgetService`, `DashboardService`) are
+    decorated on the root instance through `fastify-plugin`.
+  - Tests call `app.inject()` and never open a port.
+- **zod reaches Fastify through
+  [fastify-type-provider-zod](https://github.com/turkerdev/fastify-type-provider-zod)
+  7** (Fastify 5, zod 4).
+  - Its `validatorCompiler` and `serializerCompiler` let each route declare
+    `params`, `querystring`, `body` and `response` with the same zod schemas the MCP
+    tools use.
+  - The error handler turns its validation errors into our 422 problem+json (§3.4).
+    Fastify's default would be a 400.
+- **[@fastify/swagger](https://github.com/fastify/fastify-swagger) 9 generates OpenAPI
+  3.1 at `GET /openapi.json`.** A route returns `app.swagger()`, which is built from the
+  same schemas through the provider's `jsonSchemaTransform`.
+  - So scripts and agents get **a machine-readable API alongside MCP**: the widget kinds,
+    the ingest routes and the dashboard routes.
+  - Because both come from one set of zod schemas, they can't drift apart.
+- **Logging is [pino](https://github.com/pinojs/pino), Fastify's built-in logger:** JSON
+  lines. Its `redact` option enforces the never-log rules for headers (§10).
+- **SSE uses [@fastify/sse](https://github.com/fastify/sse),** Fastify's official plugin.
+  It handles heartbeats, `onClose` and streaming from async iterables.
+  - It is still 0.x (0.6.3), so we pin the minor version.
+  - The fallback is `reply.hijack()` and writing to `reply.raw` ourselves, about 40
+    lines.
+- **MCP uses the official SDK's Fastify adapter,
+  [@modelcontextprotocol/fastify](https://github.com/modelcontextprotocol/typescript-sdk/tree/main/packages/middleware/fastify)
+  2** (it validates the Host header).
+  - `NodeStreamableHTTPServerTransport`, from `@modelcontextprotocol/node`, is mounted
+    on `POST /mcp` and runs stateless (`sessionIdGenerator: undefined`).
+  - The route passes `request.raw`, `reply.raw` and `request.body` to
+    `transport.handleRequest`.
+  - `GET` and `DELETE` routes answer 405.
 
 ## 1. Data model
 
@@ -575,6 +615,8 @@ export default defineKind({
 | `DELETE /api/v1/widgets/{key}` | `widgets:write` | 204 if deleted, 404 if absent. Bound slots show the empty state. |
 | `GET /api/v1/widgets/{key}/history?since=&limit=` | `widgets:read` | Past writes. Cheap, and useful for debugging. |
 | `GET /api/v1/widget-kinds` | none | Kinds, JSON Schemas, limits and row shapes (the same as `list_widget_kinds`) |
+| `GET /openapi.json` | none | OpenAPI 3.1 for every route, generated from the same zod schemas |
+| Dashboard authoring | `dashboard:*` | One route per MCP authoring tool (§4.4) |
 | Later: `POST /api/v1/widgets:batch` | `widgets:write` | Several keys in one transaction |
 
 `/api/setup`, `/api/display` and `/api/log` are TRMNL's fixed paths (§8.2). The `/api/v1/`
@@ -734,10 +776,11 @@ Content-Type: application/problem+json
   Agents aren't browsers, so they normally send none.
 - **Response format.** Responses are `application/json`: our tools are fast, so nothing
   needs streaming.
-- **Library.** Use the official TypeScript SDK v2: `@modelcontextprotocol/server`, plus
-  `@modelcontextprotocol/hono` for the Hono glue. M4 confirms the package names, and that
-  the SDK still answers clients on the 2025-11-25 revision, which OpenBot may still use
-  (§11).
+- **Library.** Use the official TypeScript SDK v2: `@modelcontextprotocol/server` (2.5),
+  mounted through `@modelcontextprotocol/fastify` and `@modelcontextprotocol/node` (see
+  "HTTP layer"). M4 confirms that the SDK still answers clients on the 2025-11-25
+  revision, which OpenBot may still use (§11). If it doesn't, v1
+  (`@modelcontextprotocol/sdk` 1.32) still gets fixes.
 
 ### 4.2 Auth (B12)
 
@@ -979,7 +1022,7 @@ time-based state runs on timers:
   planner renders ahead for them (§8.3).
 
 A tab whose socket buffer passes 1 MB is dropped. It reconnects and gets a snapshot. On
-shutdown the hub ends every stream, because the scaffold's drain would otherwise wait out
+shutdown the hub ends every stream, because a graceful close would otherwise wait out
 its 5 s timeout.
 
 ### 5.4 SSE contract for the page (M2)
@@ -1023,7 +1066,7 @@ SSE for browsers. WebSockets add nothing here. The TRMNL panel polls whatever we
 | Latency | Immediate | Immediate | Up to the poll interval |
 | Reconnect | Built into `EventSource` (`retry:`) | You write it: backoff, heartbeats, resubscribe | n/a |
 | Proxies (Caddy, nginx) | A plain HTTP response; needs pings and no buffering | Needs Upgrade support configured | Always works |
-| Hono on Node | `streamSSE`, built in | A separate adapter and upgrade path (`@hono/node-ws`) | Trivial |
+| Fastify | `@fastify/sse` (official), or `reply.raw` | `@fastify/websocket`, a separate upgrade path | Trivial |
 | Cost per client | One open response, a few KB | One socket, a few KB | One request per interval (a 304 when nothing changed) |
 | Catch | Over plain HTTP/1.1, a browser allows 6 connections per host, so a 7th tab of the dashboard in one browser stalls | Everything bidirectional you must build | Wasted requests; the page is stale between polls |
 
@@ -1577,7 +1620,8 @@ number is configurable.
 | SSE connections | 50 in total | 503 |
 | Request body | 64 KiB | 413 |
 
-**Never log:**
+**Never log.** pino's `redact` paths enforce the header rows, so a stray
+`log.info({ req })` can't leak them.
 
 | Never | Log instead |
 |---|---|
