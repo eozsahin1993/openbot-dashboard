@@ -1,0 +1,1390 @@
+# Backend design (proposal)
+
+> **Status:** proposal for review (task D1). No feature code depends on it yet.
+>
+> **How to review:** every real choice has an ID, **B1** to **B24**. Reply "B7: yes" or
+> "B7: option B", or comment on the line. Numbers marked **TBD (mockups)** come from the
+> e-ink mockups being drawn in Paper. They get filled in when those mockups are approved.
+
+This document covers M1 (data and ingest), M4 (MCP) and M5 (query widgets) in detail. For
+M2 (page events) and M3 (renderer and TRMNL BYOS) it fixes only the contracts. It builds on
+[PLAN.md](../PLAN.md) and the scaffold from M0 (Hono, postgres.js, zod, plain SQL
+migrations).
+
+## Decisions at a glance
+
+| ID | Topic | Recommendation | Main alternatives |
+|---|---|---|---|
+| B1 | Schemas | Internal tables go in schema `app`. Anything query widgets may read goes in schema `data` (views and user tables). | Everything in `public`, guarded by grants |
+| B2 | Keys | Dotted lowercase keys (`calendar.today`), at most 128 characters. Pushed and query widgets share one namespace. | Free-form strings |
+| B3 | Source | The server sets the source to the token's name. Writers may add a self-reported `actor`. | Client-declared source header |
+| B4 | History | Changes only. A write whose payload hash matches the stored one only moves `written_at`: no history row, no notify. | Every write; content-addressed payloads |
+| B5 | Retention | Raw history for 30 days. Metric values also roll up to hourly buckets (kept 180 days) and daily buckets (kept 5 years). Per-key overrides in yaml; an in-process job. | Keep every raw row; partitions; pg_cron |
+| B6 | Kind versions | An integer version per kind. Writes default to the latest; older versions are upgraded on write. | Version in the kind name (`chart@2`); additive changes only |
+| B7 | Text limits | The hard limit is the largest slot's (422). Smaller slots give warnings, and templates clamp. | Truncate on the server |
+| B8 | Write semantics | `PUT` replaces the whole payload and is naturally idempotent. Optional `If-Match`, and `as_of` for ordering. | `PATCH` merge; `Idempotency-Key` header |
+| B9 | Errors | RFC 9457 `application/problem+json`, with `errors[]` carrying JSON Pointer paths | Ad-hoc `{error}` |
+| B10 | Tokens | Made with a CLI, shown once, stored as SHA-256, revocable | Tokens in `.env` |
+| B11 | Key ownership | Any token may write any key, unless the token has `key_prefixes` | The first writer owns a key |
+| B12 | MCP | Stateless Streamable HTTP at `/mcp` (spec 2026-07-28), with the same bearer tokens | OAuth 2.1; token in the URL path |
+| B13 | Change events | A row trigger calls `pg_notify` with ids only. One LISTEN connection, catch-up on reconnect. | Notify from app code; payload in the notification |
+| B14 | Browser transport | SSE, one stream per tab, carrying slot fragments rendered once on the server. Polling as a fallback. | WebSockets; polling only |
+| B15 | Message queue | None. Postgres already is the log and the fan-out. If a queue is ever needed, it is a Postgres-backed one. | Kafka, NATS, Redis Streams |
+| B16 | Analytics | Plain Postgres (indexes, views, `date_bin`). Add rollups only when a query is slow. | TimescaleDB; ClickHouse |
+| B17 | Query isolation | A separate LOGIN role and pool (`dashboard_reader`), never `SET ROLE` | `SET ROLE` on the main pool |
+| B18 | Query results | Stored in `widget_data` under the widget's key, with the same validation and events | Run at render time |
+| B19 | Query re-runs | Statement-level triggers on `data` tables, plus a periodic re-run. Unchanged results are skipped by hash. | Interval polling only |
+| B20 | Agent placement | Agents may fill only the slots the yaml marks `open` (stored in the DB) | Agents never place; the server edits the yaml |
+| B21 | Rendering | Changes mark a screen dirty and are coalesced into one render (2 s debounce, at most one render per screen per 30 s). An input hash skips Chromium; the output hash is the device `filename`. | One render per write; time-based re-render |
+| B22 | Device setup | Only MACs listed in the yaml get a key. Each setup call issues a new key. | Auto-register; pairing window |
+| B23 | Config vs DB | The yaml holds layout and devices. The DB holds data and runtime state. Hot reload. | Everything in the DB |
+| B24 | Page access | Open on the LAN by default, with an optional `VIEW_TOKEN` | Always require a login |
+
+## Overview
+
+```mermaid
+flowchart LR
+  agents["OpenBot agents"] -- "MCP POST /mcp" --> mcp["MCP tools"]
+  scripts["scripts, curl"] -- "PUT /api/v1/widgets/:key" --> api["ingest API"]
+  mcp --> svc["WidgetService: auth, validate, upsert"]
+  api --> svc
+  svc --> pg[("Postgres 17")]
+  pg -. "NOTIFY widget_changed, table_changed" .-> listen["one LISTEN connection"]
+  listen --> bus["in-process change bus"]
+  bus --> sse["SSE hub"]
+  bus --> render["render scheduler"]
+  bus --> runner["query runner"]
+  runner -- "reader pool, read-only role" --> pg
+  runner --> svc
+  render --> cache[("render cache")]
+  sse --> tabs["browser tabs and kiosks"]
+  panel["TRMNL panel"] -- "polls GET /api/display" --> byos["BYOS endpoints"]
+  byos --> cache
+```
+
+- **Every write goes through `WidgetService.write()`**: the HTTP API, MCP tools and the query
+  runner all use it. So validation, history and events behave the same whatever the writer.
+- **Consumers react to the bus, never to the request that caused the change.** A write
+  from `psql` or a second app instance causes the same updates.
+- **Devices only read the render cache.** A poll never waits for Chromium, except on a
+  cache miss.
+
+## 1. Data model
+
+### 1.1 Schemas (B1)
+
+| Schema | Holds | Who reads it |
+|---|---|---|
+| `app` | All internal tables: tokens, widget data, history, devices, renders | The app's own role only |
+| `data` | Views over `app` that expose only safe columns, plus tables that scripts create for query widgets (for example `data.homelab_disk`) | The app and the read-only `dashboard_reader` role (§7) |
+| `public` | Only `schema_migrations` (the scaffold's runner) | The app |
+
+The views are a **stable contract** for SQL that an agent writes once and saves. Internal
+tables can change underneath them without breaking saved widgets.
+
+### 1.2 Tables
+
+The DDL below is a sketch. The real DDL lives in migrations.
+
+```sql
+create schema app;
+create schema data;
+
+-- Who writes: one row per token (B3, B10). Reserved rows 'system' and 'query' have no token.
+create table app.sources (
+  id            bigint generated always as identity primary key,
+  name          text not null unique check (name ~ '^[a-z0-9][a-z0-9_-]{0,62}$'),
+  description   text,
+  token_hash    bytea unique,                    -- sha256(token); null for reserved sources
+  token_hint    text,                            -- first 8 characters, e.g. 'obd_7Kq2', for listings
+  scopes        text[] not null default '{widgets:read,widgets:write}',
+  key_prefixes  text[],                          -- null = any key (B11)
+  created_at    timestamptz not null default now(),
+  last_used_at  timestamptz,                     -- updated at most once a minute
+  revoked_at    timestamptz
+);
+
+-- The current value of every widget, upserted by key.
+create table app.widget_data (
+  key           text primary key
+                check (length(key) <= 128 and key ~ '^[a-z0-9][a-z0-9_-]*(\.[a-z0-9][a-z0-9_-]*)*$'),
+  kind          text not null,
+  kind_version  smallint not null,               -- always the kind's latest version (B6)
+  payload       jsonb not null,
+  payload_hash  bytea not null,                  -- sha256 of the RFC 8785 canonical JSON, computed by the app
+  source_id     bigint not null references app.sources (id),
+  actor         text check (length(actor) <= 64),
+  revision      bigint not null default 1,       -- +1 per content change; the ETag
+  as_of         timestamptz,                     -- the writer's "data as of" time (B8)
+  stale_after   interval,                        -- per-write override of the yaml value
+  created_at    timestamptz not null default now(),
+  changed_at    timestamptz not null default now(),  -- last content change
+  written_at    timestamptz not null default now()   -- last accepted write, no-ops too (the heartbeat)
+);
+
+-- Append-only history of every change (B4). No-op writes add no row.
+create table app.widget_history (
+  id            bigint generated always as identity,
+  written_at    timestamptz not null,
+  key           text not null,                   -- no FK: history outlives deletes
+  op            text not null check (op in ('put', 'delete')),
+  kind          text not null,
+  kind_version  smallint not null,
+  payload       jsonb,                           -- null when op = 'delete'
+  source_id     bigint not null references app.sources (id),
+  actor         text,
+  revision      bigint not null,
+  primary key (written_at, id)                   -- time first: ready for partitions or a hypertable
+);
+create index widget_history_key_time on app.widget_history (key, written_at desc);
+```
+
+**Trigger on `widget_data`.** It fires on insert, on delete, and on an update only
+`when (old.kind, old.payload_hash) is distinct from (new.kind, new.payload_hash)`. So a
+no-op write is a single in-place update of `written_at`, and fires nothing. When it does
+fire:
+
+- It appends the history row.
+- It calls `pg_notify('widget_changed', …)`, as described in §5.
+- A delete takes the deleting source from the transaction-local setting `app.source_id`.
+- Writes by the reserved `query` source skip history: their source data keeps its own.
+
+**The upsert** is one statement. Its `where` clause gives the `as_of` ordering rule:
+
+```sql
+insert into app.widget_data as w
+  (key, kind, kind_version, payload, payload_hash, source_id, actor, as_of, stale_after)
+values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+on conflict (key) do update set
+  kind = excluded.kind, kind_version = excluded.kind_version,
+  payload = excluded.payload, payload_hash = excluded.payload_hash,
+  source_id = excluded.source_id, actor = excluded.actor,
+  as_of = excluded.as_of, stale_after = excluded.stale_after,
+  written_at = now(),
+  changed_at = case when (w.kind, w.payload_hash) is distinct from (excluded.kind, excluded.payload_hash)
+                    then now() else w.changed_at end,
+  revision   = w.revision + case when (w.kind, w.payload_hash) is distinct from (excluded.kind, excluded.payload_hash)
+                    then 1 else 0 end
+where excluded.as_of is null or w.as_of is null or excluded.as_of >= w.as_of
+returning revision, changed_at = written_at as changed, created_at = written_at as created;
+-- No row returned = the write is older than the stored one, so the API answers 409 out_of_order.
+```
+
+The tables below arrive with later milestones.
+
+```sql
+-- M3: devices. Identity and telemetry live here; assignment lives in dashboard.yaml (B23).
+create table app.devices (
+  id               bigint generated always as identity primary key,
+  name             text not null unique,         -- its key under devices: in dashboard.yaml
+  mac              macaddr not null unique,
+  api_key_hash     bytea unique,                 -- null until /api/setup (B22)
+  friendly_id      text unique,                  -- 6 characters, shown on the panel at setup
+  model            text,                         -- from the Model header, e.g. 'og'
+  fw_version       text,
+  battery_voltage  numeric(4, 2),
+  rssi             smallint,
+  width            smallint,
+  height           smallint,
+  last_seen_at     timestamptz,
+  last_filename    text,                         -- what the panel was last told to show
+  removed_at       timestamptz,                  -- gone from the yaml; the row stays for history
+  created_at       timestamptz not null default now()
+);
+create table app.device_checkins (               -- one row per /api/display call
+  device_id        bigint not null references app.devices (id),
+  at               timestamptz not null default now(),
+  battery_voltage  numeric(4, 2),
+  rssi             smallint,
+  fw_version       text,
+  filename         text,
+  primary key (device_id, at)
+);
+create table app.device_logs (
+  id         bigint generated always as identity primary key,
+  device_id  bigint not null references app.devices (id),
+  at         timestamptz not null default now(),
+  entry      jsonb not null
+);
+
+-- M3: rendered images (B21). PNGs for TRMNL OG are at most 90,000 bytes, so bytea is fine.
+create table app.renders (
+  input_hash    bytea primary key,
+  image_hash    bytea not null,
+  screen        text not null,
+  profile       text not null,                   -- e.g. 'og:800x480:bw:png'
+  content_type  text not null,
+  image         bytea not null,
+  created_at    timestamptz not null default now()
+);
+create index renders_image_hash on app.renders (image_hash);
+
+-- M5: saved query widgets (B18). Their results land in app.widget_data under the same key.
+create table app.query_widgets (
+  key               text primary key,
+  kind              text not null,
+  sql               text not null check (length(sql) <= 10000),
+  static            jsonb not null default '{}', -- fixed payload parts, e.g. {"type": "bar"}
+  origin            text not null check (origin in ('config', 'agent')),
+  refresh           interval not null default '15 minutes',
+  depends_on        text[] not null default '{}', -- relations found by EXPLAIN at save time
+  created_by        bigint references app.sources (id),
+  created_at        timestamptz not null default now(),
+  updated_at        timestamptz not null default now(),
+  last_run_at       timestamptz,
+  last_result_hash  bytea,
+  last_error        text,
+  last_duration_ms  integer
+);
+
+-- M5: agent-chosen widgets in slots that the yaml marks open (B20).
+create table app.placements (
+  screen     text not null,
+  slot       smallint not null,
+  key        text not null,
+  placed_by  bigint references app.sources (id),
+  placed_at  timestamptz not null default now(),
+  primary key (screen, slot)
+);
+```
+
+**Views in `data`** (owned by the app, so the reader needs no grant on `app`):
+
+```sql
+create view data.widget_history as             -- pushed history, without internal ids
+  select h.written_at, h.key, h.kind, h.payload, s.name as source, h.actor
+  from app.widget_history h join app.sources s on s.id = h.source_id
+  where h.op = 'put';
+
+create view data.metric_points as              -- raw: one row per metric per change
+  select h.written_at, h.key, m->>'id' as metric, m->>'label' as label,
+         (m->>'value')::double precision as value, m->>'unit' as unit
+  from app.widget_history h, jsonb_array_elements(h.payload->'metrics') m
+  where h.kind = 'metrics' and h.op = 'put';
+
+-- Evenly spaced series for charts (B5), filled by the rollup job (§1.5).
+-- data.metric_hourly and data.metric_daily are views over it, one per bucket_width.
+create table app.metric_rollups (
+  bucket_width  interval not null check (bucket_width in ('1 hour', '1 day')),
+  bucket_start  timestamptz not null,
+  key           text not null,
+  metric        text not null,                   -- the metric's id, else its label
+  last          double precision,                -- value at bucket end, carried forward when unchanged
+  min           double precision,
+  max           double precision,
+  changes       integer not null,                -- raw rows that fell in the bucket
+  primary key (bucket_width, key, metric, bucket_start)
+);
+
+create view data.device_checkins as            -- M3: a battery chart comes for free
+  select d.name as device, c.at, c.battery_voltage, c.rssi
+  from app.device_checkins c join app.devices d on d.id = c.device_id;
+```
+
+### 1.3 History: what to store (B4)
+
+Some sources write every 5 minutes or faster, and scripts may push more often still. Many
+of those writes repeat the last payload: the calendar didn't change, the disk is still at
+71%.
+
+| Option | Rows | Charts |
+|---|---|---|
+| **A. Changes only (recommended)** | One per content change. A no-op write moves `widget_data.written_at` (the heartbeat that keeps "updated 2m ago" true) and nothing else: no history row, no notify, no render. | Raw rows are change points. The rollup job (§1.5) carries values forward, so `data.metric_hourly` and `data.metric_daily` are evenly spaced and saved SQL stays simple. |
+| B. Every write, with a `changed` flag | One per write: 8,640 a day for 30 widgets at 5 minutes, even when nothing changes | Every point is a row, but most rows are duplicates |
+| C. Every write, with payloads deduplicated by hash | One small row per write | One extra join, and garbage collection on retention |
+
+The no-op check compares `payload_hash`: the app computes SHA-256 over the validated
+payload's canonical JSON (RFC 8785).
+
+### 1.4 Migrations
+
+- Plain SQL files, as in the scaffold (`NNNN_name.sql`, checksummed, all pending files in
+  one transaction). Planned files:
+
+  | Milestone | Migration contents |
+  |---|---|
+  | M1 | Schemas, `sources` (with the reserved rows), `widget_data`, `widget_history`, the trigger, `metric_rollups`, and the views `data.widget_history`, `data.metric_points`, `data.metric_hourly` and `data.metric_daily` |
+  | M3 | `devices`, `device_checkins`, `device_logs`, `renders`, `data.device_checkins` |
+  | M5 | `query_widgets`, `placements`, the `dashboard_reader` role (NOLOGIN) and its grants, `app.notify_table_changed()` |
+
+  Numbers are taken at merge time; the scaffold's rule is to renumber on a clash.
+- **No secrets in migrations.** A migration creates `dashboard_reader` as NOLOGIN. At
+  startup the app runs `alter role … login password …` from `QUERY_DB_PASSWORD`, and never
+  logs that statement.
+- Kind version bumps that change stored payloads ship as a migration plus the TS upgrade
+  function (§2.4).
+- `create index concurrently` can't run inside the runner's transaction. That's fine at
+  this scale. If it's ever needed, add a non-transactional migration flag.
+
+### 1.5 Retention and downsampling (B5)
+
+| Data | Kept for | How |
+|---|---|---|
+| `widget_history` (raw changes) | 30 days. Per key glob in the yaml, e.g. `homelab.*: 3d` for a chatty script, or `calendar.*: 365d` | The in-process job, under an advisory lock, deleting in batches of 10,000 by `written_at` |
+| `metric_rollups`, hourly | 180 days | Every hour, the job buckets the last hour's metric changes with `date_bin()` and carries values forward. Only `metrics` widgets roll up, because their values are numbers; text kinds have nothing to average. |
+| `metric_rollups`, daily | 5 years | Built from the hourly rows once a day |
+| `device_checkins` | 90 days | The same job |
+| `device_logs` | 30 days | The same job |
+| `renders` | The latest 10 per screen and profile, plus every image a device currently shows | The same job |
+| `widget_data`, `query_widgets` | Until deleted | n/a |
+| `sources` | For good, revoked ones too: history refers to them | n/a |
+
+**Worked numbers, worst case.** Take 30 `metrics` widgets with 4 values each (120
+series), written every 5 minutes, each write a real change. That is 360 writes an hour,
+or 0.1 a second.
+
+| Tier | Rows a day | Kept | Rows held | Size (rough) |
+|---|---|---|---|---|
+| Raw history (about 1 KB a row) | 8,640 | 30 days | 259,000 | 260 MB |
+| Hourly rollups (about 100 B a row) | 2,880 | 180 days | 518,000 | 50 MB |
+| Daily rollups | 120 | 5 years | 219,000 | 20 MB |
+| *For comparison: raw rows for a year, no rollups* | 8,640 | 365 days | 3.2 million | 3 GB |
+
+Real use is far smaller, because no-op writes add nothing. A script writing every 10
+seconds adds 8,640 rows a day on its own: the same as all 30 widgets above. That is what
+the per-glob raw retention is for.
+
+- **No pg_cron.** The official `postgres:17` image has none, so the jobs run in the app.
+- **Partitioning threshold.** Switch `widget_history` to monthly range partitions only
+  when it passes about 20 million rows, or when the daily delete takes longer than a
+  second. The primary key already starts with `written_at`, so the switch needs no
+  schema change.
+
+## 2. Widget kinds
+
+Each kind is one folder, `src/widgets/<kind>/`, holding:
+
+- `schema.ts`: zod schemas per version, plus upgrade functions.
+- `rows.ts`: query rows to payload (M5).
+- `template.liquid` (M2).
+- `fixtures/*.json`: synthetic data.
+
+The JSON Schema that `list_widget_kinds` returns is generated from the zod schema
+(`z.toJSONSchema`). That keeps a single source of truth.
+
+### 2.1 The write envelope
+
+```ts
+// Body of PUT /api/v1/widgets/{key}, and update_widget's input (plus key).
+type WidgetWrite = {
+  kind: "text" | "list" | "agenda" | "digest" | "metrics" | "chart";
+  version?: number;        // kind schema version; default: the latest (B6)
+  payload: Payload;        // validated by that kind and version's schema
+  stale_after?: Duration;  // overrides the yaml value for this write
+  as_of?: DateTime;        // an older as_of than the stored one → 409 out_of_order (B8)
+  actor?: string;          // ≤ 64 characters, self-reported: agent or routine name (B3)
+};
+type Duration = string;    // "90s" | "15m" | "2h" | "1d": /^\d+[smhd]$/, the same format as the yaml
+type DateTime = string;    // ISO 8601 with an offset: "2026-12-11T09:30:00-05:00" or "...Z"
+type IsoDate = string;     // "2026-12-11"
+type DateOrDateTime = IsoDate | DateTime;
+type Priority = "low" | "normal" | "high";   // high renders with the `alert` color role
+```
+
+These rules hold for every kind:
+
+- **Objects are strict.** An unknown field gets a 422, so typos like `subtitle` show up.
+- **Text is plain:** no HTML, no Markdown. Strings are NFC-normalized and trimmed. Control
+  characters are rejected, except `\n` where a field allows it. Lengths count grapheme
+  clusters (`Intl.Segmenter`), so "é" or an emoji counts as 1. Templates escape all output.
+- **Times** show in the yaml `timezone`. A date without a time means all day.
+- **Every payload may have a `title`** (at most `L.title`). The yaml `title` is the
+  fallback.
+
+### 2.2 Text limits (B7): placeholders
+
+> **TBD (mockups).** Every number in this table comes from the e-ink mockups in Paper.
+> The **full** column is the hard limit: a write over it gets a 422. The other columns are
+> soft: the write is accepted with a warning that names the slot, and the template clamps
+> the text with an ellipsis or shows fewer items.
+
+| Limit | Meaning | full | half (wide) | half (tall) | quadrant |
+|---|---|---|---|---|---|
+| `L.title` | widget title, characters | TBD | TBD | TBD | TBD |
+| `L.headline` | text: headline | TBD | TBD | TBD | TBD |
+| `L.body` | text: body, characters (lines TBD) | TBD | TBD | TBD | TBD |
+| `L.list_items` | list: items | TBD | TBD | TBD | TBD |
+| `L.list_item` | list: one item's text | TBD | TBD | TBD | TBD |
+| `L.agenda_events` | agenda: events in total | TBD | TBD | TBD | TBD |
+| `L.event_title` | agenda: event title | TBD | TBD | TBD | TBD |
+| `L.event_location` | agenda: event location | TBD | TBD | TBD | TBD |
+| `L.digest_items` | digest: items | TBD | TBD | TBD | TBD |
+| `L.digest_summary` | digest: summary line | TBD | TBD | TBD | TBD |
+| `L.digest_source` | digest: source label | TBD | TBD | TBD | TBD |
+| `L.digest_text` | digest: one-liner | TBD | TBD | TBD | TBD |
+| `L.metrics` | metrics: tiles | TBD | TBD | TBD | TBD |
+| `L.metric_label` | metrics: label, delta label | TBD | TBD | TBD | TBD |
+| `L.metric_unit` | metrics: unit | TBD | TBD | TBD | TBD |
+| `L.chart_series` | chart: series | TBD | TBD | TBD | TBD |
+| `L.chart_points` | chart: points per series | TBD | TBD | TBD | TBD |
+| `L.chart_label` | chart: category or series label | TBD | TBD | TBD | TBD |
+
+The server knows which slots show each key (from the yaml), so warnings are specific. For
+example: "screen `morning`, slot 3 (quadrant) shows N of 7 items".
+
+### 2.3 Payloads, version 1
+
+```ts
+type TextV1 = {
+  title?: string;
+  headline: string;               // ≤ L.headline
+  body?: string;                  // ≤ L.body; "\n" separates paragraphs
+  tone?: "normal" | "alert";      // alert → the `alert` color role
+};
+
+type ListV1 = {
+  title?: string;
+  items: {                        // 0..L.list_items; an empty list renders "Nothing here"
+    text: string;                 // ≤ L.list_item
+    done?: boolean;               // default false
+    due?: DateOrDateTime;
+    priority?: Priority;
+  }[];
+  hide_done?: boolean;            // default false
+};
+
+type AgendaV1 = {
+  title?: string;
+  range?: { from: IsoDate; to: IsoDate };   // days covered; empty days render "No events"
+  events: {                       // 0..L.agenda_events; grouped by day in the yaml timezone
+    title: string;                // ≤ L.event_title
+    start: DateOrDateTime;        // a date alone = all-day
+    end?: DateOrDateTime;
+    location?: string;            // ≤ L.event_location
+    status?: "confirmed" | "tentative" | "cancelled";
+  }[];
+};
+
+type DigestV1 = {
+  title?: string;
+  summary?: string;               // ≤ L.digest_summary, one line above the items
+  total?: number;                 // e.g. 23 unread when items holds the top 5
+  items: {                        // 0..L.digest_items
+    source: string;               // ≤ L.digest_source: sender, feed or site
+    text: string;                 // ≤ L.digest_text: the one-liner
+    priority?: Priority;
+    at?: DateTime;
+    count?: number;               // e.g. messages in the thread
+  }[];
+};
+
+type MetricsV1 = {
+  title?: string;
+  metrics: {                      // 1..L.metrics; one metric = the "big number with delta" tile
+    id?: string;                  // stable id for charts from history: /^[a-z0-9_]{1,32}$/
+    label: string;                // ≤ L.metric_label
+    value: number | null;         // null = unknown, renders "—"
+    unit?: string;                // ≤ L.metric_unit: "%", "GB", "ms"
+    precision?: 0 | 1 | 2 | 3;    // decimals shown
+    delta?: number;               // change against the previous period, same unit
+    delta_label?: string;         // ≤ L.metric_label: "vs yesterday"
+    good?: "up" | "down";         // default "up"; sets arrow emphasis and threshold direction
+    warn_at?: number;             // crossing it in the bad direction → warn
+    alert_at?: number;            // → alert
+    state?: "ok" | "warn" | "alert" | "unknown";   // overrides the thresholds
+  }[];
+};
+
+type ChartV1 = {
+  title?: string;
+  type: "sparkline" | "line" | "bar" | "hbar" | "heatmap";
+  // sparkline, line, bar: x is a time or a category.
+  // hbar: a ranked top-N list, where x is the label. heatmap: a calendar grid, where x is a date.
+  series: {                       // 1..L.chart_series; hbar and heatmap take exactly 1
+    name?: string;                // ≤ L.chart_label; legend when there are 2 or more series
+    points: { x: string | number; y: number | null }[];   // 1..L.chart_points
+  }[];
+  y?: { min?: number; max?: number; unit?: string };
+  annotate?: "none" | "last" | "min_max";   // default "last"
+};
+```
+
+Here is how the zod side looks, using `list` as the example:
+
+```ts
+const ListItem = z.strictObject({
+  text: text(L.list_item),          // helper: NFC, trim, control chars, grapheme count → code "too_long"
+  done: z.boolean().optional(),
+  due: dateOrDateTime.optional(),
+  priority: priority.optional(),
+});
+export const ListV1 = z.strictObject({
+  title: text(L.title).optional(),
+  items: z.array(ListItem).max(L.list_items),
+  hide_done: z.boolean().optional(),
+});
+export default defineKind({
+  kind: "list",
+  description: "Reminders and todos, with an optional due time and done flag.",
+  versions: { 1: ListV1 },
+  upgrades: {},                     // e.g. { 1: (v1) => v2 } once v2 exists
+  rows: listFromRows,               // M5
+});
+```
+
+### 2.4 Versioning (B6)
+
+1. **Each kind has an integer version, starting at 1.** Within a version, changes are
+   backward-compatible only: new optional fields, new enum values that older templates
+   ignore, or looser limits.
+2. **A breaking change makes version N+1**, along with `upgrade(N → N+1)`. Writers may
+   keep sending N: the server upgrades on write and stores only the latest version. So
+   templates and query views only ever handle one shape. History keeps what was written,
+   with its `kind_version`.
+3. **When the version is bumped, a migration upgrades stored `widget_data` rows.**
+4. **`version` is optional and defaults to the latest.** A version above the latest, or a
+   retired one, gets a 422. If a payload fails the latest version but passes an older one,
+   the error says so ("this looks like v1; send `version: 1`").
+5. **`list_widget_kinds` reports `version` (the latest) and `accepted_versions`.**
+   Limits may change without a version bump (they come from the mockups). Tightening one
+   goes in the changelog.
+
+| Versioning option | Verdict |
+|---|---|
+| **Integer per kind, upgraded on write (recommended)** | One stored shape; old writers keep working |
+| Version in the kind name (`chart@2`) | Keys would change kind on an upgrade; yaml would need edits |
+| Additive changes only, never break | Fine until the first real redesign, then there is no way out |
+
+## 3. Ingest HTTP API
+
+### 3.1 Endpoints
+
+| Method and path | Scope | Purpose |
+|---|---|---|
+| `PUT /api/v1/widgets/{key}` | `widgets:write` | Create or replace a widget's data |
+| `GET /api/v1/widgets/{key}` | `widgets:read` | The current value plus metadata. `ETag` is the revision. |
+| `GET /api/v1/widgets?prefix=calendar.` | `widgets:read` | Keys with metadata, no payloads |
+| `DELETE /api/v1/widgets/{key}` | `widgets:write` | 204 if deleted, 404 if absent. Bound slots show the empty state. |
+| `GET /api/v1/widgets/{key}/history?since=&limit=` | `widgets:read` | Past writes. Cheap, and useful for debugging. |
+| `GET /api/v1/widget-kinds` | none | Kinds, JSON Schemas, limits and row shapes (the same as `list_widget_kinds`) |
+| Later: `POST /api/v1/widgets:batch` | `widgets:write` | Several keys in one transaction |
+
+`/api/setup`, `/api/display` and `/api/log` are TRMNL's fixed paths (§8.2). The `/api/v1/`
+prefix keeps ours apart from them.
+
+### 3.2 Auth and what "source" means (B3, B10, B11)
+
+- **Tokens.** Each one is `Authorization: Bearer obd_<32 base62 characters>`, about 190
+  bits of randomness. The `obd_` prefix lets secret scanners spot a leaked token.
+- **Storage.** The server stores only `sha256(token)` and looks a token up by its hash.
+  Plain SHA-256 is enough because the tokens are random, not passwords.
+- **Failures.** A missing, unknown or revoked token gets a 401 with
+  `WWW-Authenticate: Bearer`. A missing scope, or a key outside the token's
+  `key_prefixes`, gets a 403.
+- **A source is a named writer identity: one token, one source.** Examples are
+  `openbot-mail`, `openbot-calendar` and `backup-script`.
+  - The server derives the source from the token, so a writer can't claim to be another.
+    Every `widget_data` row and history row records `source_id`.
+  - Writers may add `actor`, a self-reported label such as an agent or routine name. It is
+    stored and shown, but marked as self-reported. It helps when several agents share one
+    token.
+  - Reserved sources: `query` (saved query widgets) and `system` (maintenance).
+- **Token management** is a CLI, run with
+  `docker compose exec app node dist/cli.js token <create|list|rotate|revoke> <name>`.
+  - `create` and `rotate` print the token once.
+  - Options: `--scopes widgets:write,widgets:read,queries:write` and
+    `--key-prefix mail. --key-prefix calendar.`.
+  - Tokens never sit in `.env` or the yaml. So the yaml has no secrets, and revoking a
+    token needs no restart.
+- **Key ownership (B11).** Any token may overwrite any key by default: you can see who
+  wrote what, and the setup is simple. To fence off a writer, restrict its token with
+  `key_prefixes`.
+
+### 3.3 Write semantics (B8)
+
+- **`PUT` replaces the whole payload.** It answers 201 when the key is new and 200 when it
+  already existed. The body is `{key, revision, created, changed, written_at, warnings}`
+  and `ETag: "<revision>"`.
+- **It is idempotent without an `Idempotency-Key`.** The same body twice leaves the same
+  state.
+  - The second write returns `changed: false`, and `revision` stays the same.
+  - It adds no history row, sends no notify and causes no render (B4).
+  - `written_at` still moves forward. It works as a heartbeat: "updated 5m ago" stays
+    true, and the widget doesn't go stale while its routine keeps running.
+- **Optional `If-Match: "<revision>"`** answers 412 if someone else wrote in between. Use
+  it for read-modify-write, for example when an agent ticks off one list item.
+- **Optional `as_of`** protects against reordering. A late retry carrying older data gets
+  409 `out_of_order`, and the newer data stays.
+- **Guards:**
+  - If the yaml binds the key to another kind: 422 `kind_mismatch`.
+  - If a saved query feeds the key: 409 `key_owned_by_query`.
+  - A body over 64 KiB: 413. A body that isn't JSON: 415.
+- **There is no `PATCH` in v1.** Full replacement keeps retries and history trivial.
+  Agents read and write when they need to.
+
+Example (synthetic data):
+
+```http
+PUT /api/v1/widgets/reminders.today HTTP/1.1
+Authorization: Bearer obd_EXAMPLEEXAMPLEEXAMPLEEXAMPLEEXAM
+Content-Type: application/json
+
+{
+  "kind": "list",
+  "payload": {
+    "title": "Today",
+    "items": [
+      { "text": "Water the plants", "due": "2026-12-11T18:00:00Z" },
+      { "text": "Return library books", "priority": "high" },
+      { "text": "Book a haircut", "done": true }
+    ]
+  },
+  "stale_after": "6h",
+  "actor": "morning-routine"
+}
+```
+
+```http
+HTTP/1.1 201 Created
+ETag: "1"
+
+{
+  "key": "reminders.today", "revision": 1, "created": true, "changed": true,
+  "written_at": "2026-12-11T07:00:02Z",
+  "warnings": [
+    { "path": "", "code": "unbound_key", "message": "No screen shows 'reminders.today' yet." }
+  ]
+}
+```
+
+### 3.4 Errors (B9)
+
+All errors use RFC 9457 `application/problem+json`. A validation error lists every
+problem with a JSON Pointer (RFC 6901) path into the request body. That lets an agent fix
+everything in one retry. The numbers below are illustrative.
+
+```http
+HTTP/1.1 422 Unprocessable Content
+Content-Type: application/problem+json
+
+{
+  "type": "/errors/validation_failed",
+  "title": "The payload does not match widget kind 'list' v1",
+  "status": 422,
+  "errors": [
+    { "path": "/payload/items/3/text", "code": "too_long",
+      "message": "Must be at most 60 characters; got 84.", "limit": 60, "actual": 84 },
+    { "path": "/payload/items/5/due", "code": "invalid_date",
+      "message": "Must be an ISO 8601 date (2026-12-11) or a date-time with an offset." },
+    { "path": "/payload/color", "code": "unknown_field",
+      "message": "'color' is not a field of list v1. Fields: title, items, hide_done." }
+  ]
+}
+```
+
+| Status | `type` | When |
+|---|---|---|
+| 400 | `bad_request` | Malformed JSON, or a bad key |
+| 401 | `unauthorized` | Missing, unknown or revoked token |
+| 403 | `forbidden` | Missing scope, or a key outside `key_prefixes` |
+| 404 | `not_found` | Unknown key on GET or DELETE |
+| 409 | `out_of_order`, `key_owned_by_query` | See §3.3 |
+| 412 | `revision_mismatch` | `If-Match` failed |
+| 413 / 415 | `too_large` / `unsupported_media_type` | Body over 64 KiB, or not JSON |
+| 422 | `validation_failed`, `kind_mismatch`, `unknown_kind` | Schema problems; `errors[]` is always present |
+| 429 | `rate_limited` | Comes with `Retry-After` (§10) |
+| 503 | `unavailable` | Postgres is down |
+
+## 4. MCP server for OpenBot agents (M4)
+
+### 4.1 Transport (B12)
+
+- **The endpoint is `POST /mcp`**, using Streamable HTTP as defined in MCP spec
+  **2026-07-28** ([transport][mcp-http]).
+  - That revision removed protocol-level sessions and the GET stream. So `GET` and
+    `DELETE` on `/mcp` answer 405, and `Mcp-Session-Id` is ignored.
+  - That suits us: each tool call is a request and a response, and the server never
+    starts a message.
+- **Headers.** Every POST must carry `MCP-Protocol-Version`. A mismatch or an unsupported
+  version gets the spec's 400.
+- **Origin.** The spec says servers "MUST validate the `Origin` header"
+  ([transport][mcp-http]). We answer 403 when it is present and not in `ALLOWED_ORIGINS`.
+  Agents aren't browsers, so they normally send none.
+- **Response format.** Responses are `application/json`: our tools are fast, so nothing
+  needs streaming.
+- **Library.** Use the official TypeScript SDK v2: `@modelcontextprotocol/server`, plus
+  `@modelcontextprotocol/hono` for the Hono glue. M4 confirms the package names, and that
+  the SDK still answers clients on the 2025-11-25 revision, which OpenBot may still use
+  (§11).
+
+### 4.2 Auth (B12)
+
+The spec makes authorization optional ("Authorization is **OPTIONAL** for MCP
+implementations", [authorization][mcp-auth]). Its HTTP flow is OAuth 2.1, and it says
+nothing about static keys.
+
+| Option | How it works | For | Against |
+|---|---|---|---|
+| **A. Static bearer token (recommended)** | `Authorization: Bearer obd_…` in OpenBot's MCP server settings | The same tokens and sources as HTTP; trivial to set up | Outside the spec's OAuth flow, which is fine on a LAN. The client must be able to send a header. |
+| B. Token in the path (`/mcp/t/<token>`) | For clients that can't set headers | Works with any client | The token lands in URLs and logs, so it needs redaction |
+| C. OAuth 2.1 with RFC 9728 metadata | The spec's flow | Standard | Needs an authorization server and a login UI; heavy for a homelab |
+
+Under option A, each OpenBot agent (or all of them together) gets its own source token.
+MCP tool calls need the scope `mcp`, plus `widgets:*` or `queries:write`. We never forward
+tokens anywhere, which satisfies the spec's rule that servers "MUST NOT accept or transit
+any other tokens" ([authorization][mcp-auth]).
+
+### 4.3 Tools
+
+Every tool declares an `inputSchema` and an `outputSchema`. Results come back as
+`structuredContent`, with the same JSON in a text block for older clients.
+
+**Errors.** Validation problems come back as a tool result with `isError: true` and the
+same `errors[]` as the HTTP 422, so the model can read them and retry. Malformed calls and
+unknown tools stay JSON-RPC errors.
+
+| Tool | Input | Output | Annotations |
+|---|---|---|---|
+| `list_widget_kinds` | `{ kind?, key? }` | `{ kinds: [{ kind, version, accepted_versions, description, input_schema, limits, row_shape, example }] }`. With `key`: also `slots: [{screen, slot, size}]` and that key's effective limits | readOnly |
+| `list_widgets` *(proposed addition)* | `{ prefix? }` | `{ widgets: [{ key, kind, bound_to: [{screen, slot, size}], has_data, written_at, source, stale }] }`: how an agent learns which keys the screens expect | readOnly |
+| `update_widget` | `WidgetWrite & { key }` | `{ key, revision, created, changed, written_at, warnings[] }` | idempotent |
+| `get_widget` | `{ key }` | `{ key, kind, version, payload, source, actor, revision, written_at, changed_at, stale }` | readOnly |
+| `delete_widget` | `{ key }` | `{ key, deleted: boolean }` | destructive, idempotent |
+| `describe_data` *(M5)* | `{ table? }` | `{ tables: [{ name, comment, row_estimate, columns: [{name, type, comment}], sample_rows? }] }`: only what `dashboard_reader` can see | readOnly |
+| `preview_query` *(M5)* | `{ sql, kind, static? }` | `{ columns, rows (first 20), row_count, truncated, duration_ms, payload?, errors?, preview_url? }` | readOnly |
+| `save_query_widget` *(M5)* | `{ key, kind, sql, static?, refresh?, place?: {screen, slot} }` | `{ key, depends_on, revision, placed, warnings[] }` | idempotent |
+
+Tool descriptions double as guidance for the agent, for example: "Keep text short. The
+limits are in list_widget_kinds. If you get too_long, shorten that field and call again."
+The OpenBot skill (M4) repeats this guidance with examples.
+
+## 5. Change propagation and realtime
+
+### 5.1 The notification (B13)
+
+- **Channels.** `widget_changed` comes from the `widget_data` trigger. It fires only on
+  real changes: no-op writes are skipped by payload hash (B4). `table_changed` comes from
+  statement-level triggers on watched `data` tables (§7.4).
+- **The payload is ids only, never data:**
+
+  ```json
+  {"op": "put", "key": "calendar.today", "rev": 42}
+  ```
+
+  `pg_notify` caps payloads near 8,000 bytes, and subscribers read the row anyway. For
+  `table_changed` the payload is just `data.homelab_disk`.
+- **NOTIFY is transactional.** It is delivered at commit, and identical notifications in
+  one transaction collapse into one, so a bulk insert into a watched table gives one event.
+- **One LISTEN connection per app process.** postgres.js `sql.listen()` keeps a dedicated
+  connection and reconnects by itself. Its `onlisten` callback fires on every
+  (re)connect, and that drives catch-up (§5.2).
+
+### 5.2 Do we need a message queue like Kafka? (B15)
+
+**No, not at this scale.** We checked the argument, and it holds:
+
+- **Volume.** Writes run from a few dozen an hour (hourly agents) to a few hundred.
+  - 30 widgets every 5 minutes is 360 writes an hour, or 0.1 a second.
+  - A chatty script or a burst from one routine can reach a few a second. Even 10 a
+    second is trivial for Postgres, which handles thousands of small upserts a second on
+    homelab hardware.
+  - Kafka is built for millions of messages a second.
+- **Bursts and growth are handled downstream, not by a broker.**
+  - No-op writes stop at the upsert (B4).
+  - Renders are coalesced per screen (§5.3).
+  - Raw history expires into rollups (§1.5).
+  - The panel's own `refresh_rate` caps how fresh it can be anyway (§5.5).
+- **Postgres already has both pieces.**
+  - `widget_history` is a durable, ordered, queryable log of every change. Kafka's main
+    feature, replay from an offset, is a `where written_at > $t` query here.
+  - LISTEN/NOTIFY gives low-latency fan-out to one process, and the in-process bus spreads
+    it to many subscribers.
+- **Kafka would cost us.** It is one more stateful JVM service (KRaft mode) to run, back
+  up, upgrade and secure. It would also bring a second source of truth that can drift
+  from Postgres. We would get nothing for it.
+
+**The real gap: NOTIFY isn't durable.** If the app is down, restarting, or between
+LISTEN reconnects, the notifications from that window are gone. The cheap fix uses state
+we already have:
+
+- **On LISTEN reconnect.** The bus remembers the highest `changed_at` it has seen. When
+  `onlisten` fires again, it reads
+  `select key, revision from app.widget_data where changed_at > $last`, plus the delete
+  rows in `widget_history` since `$last`. It emits those as normal events, and SSE clients
+  get a fresh snapshot.
+- **On startup and on reconnect, for screens.** For every screen a device shows, the
+  render scheduler recomputes the input hash (§8.1) and compares it with the newest
+  `app.renders` row for that screen.
+  - This is the "changed since the last render" check (`changed_at` against a
+    last-rendered marker), done precisely: the hash also covers config edits and
+    staleness flips.
+  - Only screens whose hash differs are rendered again. Computing a hash takes
+    milliseconds; Chromium runs only for real changes.
+- **On startup and on reconnect, for queries.** The query runner re-runs saved queries
+  whose `last_run_at` is older than their `refresh`, or that depend on a table changed in
+  the gap.
+
+So a missed notification delays an update until the next reconnect or restart catch-up.
+It never loses one.
+
+**When we would need a real queue, and which one.**
+
+| Trigger | What we would use |
+|---|---|
+| Render jobs spread across separate containers (a renderer service apart from the app) | A Postgres-backed queue: **pg-boss** or **graphile-worker** (both Node; graphile-worker also wakes on LISTEN), or our own table drained with `select … for update skip locked` |
+| Outgoing webhooks or other side effects that need retries, backoff and a dead-letter list | The same |
+| Several app instances behind a load balancer | Nothing new: each instance LISTENs. Jobs that must run once (retention, query re-runs) take an advisory lock, as the migration runner already does. |
+| Leaving Postgres as the hub, or cross-site fan-out | Only then NATS (JetStream) or Redis Streams; Kafka last |
+
+A Postgres-backed queue keeps one database to back up, makes jobs transactional with the
+writes that create them, and scales well past anything a homelab produces.
+
+### 5.3 In-process fan-out
+
+```ts
+type ChangeEvent =
+  | { type: "widget"; op: "put" | "delete"; key: string; rev: number }   // real changes only
+  | { type: "table"; table: string }
+  | { type: "config"; hash: string };
+interface ChangeBus {
+  subscribe(filter: (e: ChangeEvent) => boolean, handler: (e: ChangeEvent) => void): () => void;
+}
+```
+
+| Subscriber | Reacts to | Does |
+|---|---|---|
+| SSE hub | `widget` for keys shown on a screen that has open tabs; `config` | Renders the slot fragment **once**, then writes it to every tab on that screen. At most one fragment per slot per second: a fast script's writes fold into the latest. |
+| Render scheduler (M3) | `widget` and `config` events, but only for screens some device shows | Marks the screen dirty. It renders after 2 s without further writes, and at most once per 30 s per screen; later writes fold into the next render. So a routine that updates four widgets in a few seconds causes one render per affected screen, not four. Renders only if the input hash is new. |
+| Query runner (M5) | `table`, and `widget` (history views count as `app.widget_history`) | Waits 5 s per query widget and runs it at most every 10 s |
+| Devices | nothing | Panels poll; there is nothing to push to them |
+
+**Timers instead of events, for time.** Heartbeats (no-op writes) send no notify, so
+time-based state runs on timers:
+
+- **Browsers.** Every 60 s the SSE hub reads
+  `select key, written_at from app.widget_data where written_at > $last_tick` (a tiny
+  table). It sends `seen` to the tabs showing those keys.
+- **Device screens.** Every 5 minutes the render scheduler re-evaluates the age labels and
+  stale flags. They are part of the input hash, so a screen re-renders only when a label's
+  text actually changes.
+
+A tab whose socket buffer passes 1 MB is dropped. It reconnects and gets a snapshot. On
+shutdown the hub ends every stream, because the scaffold's drain would otherwise wait out
+its 5 s timeout.
+
+### 5.4 SSE contract for the page (M2)
+
+`GET /screens/{screen}/events`:
+
+```text
+retry: 3000
+
+event: snapshot
+data: {"slots":[{"slot":0,"key":"calendar.today","rev":42,"html":"<section …>"}, …]}
+
+event: slot
+data: {"slot":0,"key":"calendar.today","rev":43,"html":"<section …>"}
+
+event: seen
+data: {"calendar.today":"2026-12-11T07:05:01Z"}
+
+event: reload
+data: {}
+
+: ping
+```
+
+- Every connect gets a full `snapshot`: a screen has 8 slots at most, so there is no
+  replay buffer and no `Last-Event-ID` bookkeeping.
+- `seen` carries heartbeat times, at most once a minute (§5.3).
+- `reload` follows a config change.
+- A `: ping` comment every 25 s keeps proxies from closing an idle stream.
+- "Updated 5m ago" labels are computed in the browser from a `data-written-at`
+  attribute, which `seen` updates. Time passing needs no events.
+
+### 5.5 SSE, WebSockets or polling (B14)
+
+You asked how this performs with many endpoints, and whether to use WebSockets. **Use
+SSE for browsers. WebSockets add nothing here. The TRMNL panel polls whatever we pick.**
+
+| | **SSE (recommended)** | WebSockets | Polling with ETag |
+|---|---|---|---|
+| Direction | Server to client, which is all the page needs | Both ways | The client asks |
+| Latency | Immediate | Immediate | Up to the poll interval |
+| Reconnect | Built into `EventSource` (`retry:`) | You write it: backoff, heartbeats, resubscribe | n/a |
+| Proxies (Caddy, nginx) | A plain HTTP response; needs pings and no buffering | Needs Upgrade support configured | Always works |
+| Hono on Node | `streamSSE`, built in | A separate adapter and upgrade path (`@hono/node-ws`) | Trivial |
+| Cost per client | One open response, a few KB | One socket, a few KB | One request per interval (a 304 when nothing changed) |
+| Catch | Over plain HTTP/1.1, a browser allows 6 connections per host, so a 7th tab of the dashboard in one browser stalls | Everything bidirectional you must build | Wasted requests; the page is stale between polls |
+
+- **WebSockets would only pay off for client-to-server traffic.** The later settings page
+  can send ordinary `POST`s.
+- **Polling is the fallback.** `?refresh=60` serves the page with a meta refresh and an
+  ETag, for kiosk browsers without `EventSource`, such as old e-reader browsers.
+- **The 6-connection limit** goes away with HTTP/2, for example behind a TLS reverse
+  proxy. If it ever matters without one, tabs can share one stream through a
+  `BroadcastChannel`.
+
+**The TRMNL panel can only poll.** It wakes on its timer and calls `GET /api/display`.
+It sleeps for the `refresh_rate` seconds we return, with the radio off, so nothing can
+push to it.
+
+- **Latency** is therefore at most one refresh interval.
+- **We can tune that interval.** We can shorten `refresh_rate` (for example on USB power,
+  or in the daytime) or lengthen it (quiet hours, M6).
+- **An unchanged `filename` means no download and no redraw** (§8.2). That is what makes
+  short intervals cheap.
+- **Ingest frequency and panel refresh are independent settings.**
+  - A writer pushes on its own schedule. The yaml's `stale_after` should follow that
+    schedule.
+  - The device's `refresh` in the yaml sets how often the panel looks.
+  - Writing every 10 s for a panel that wakes every 15 minutes is harmless: the writes
+    coalesce, and the panel shows the latest at its next wake. It just can't be fresher
+    than its refresh interval.
+
+**Expected load at homelab scale** (estimates):
+
+| Path | Expected | Cost each | Headroom |
+|---|---|---|---|
+| Writes | A few dozen to a few hundred an hour (30 widgets every 5 min = 360 an hour, 0.1 a second); bursts of a few a second | A change costs one upsert, a history insert and a notify: a few ms. A no-op costs one in-place update of `written_at`. | Thousands a second; 10 a second would still be trivial |
+| Browser tabs on SSE | 1 to 20 | An open response, a few KB of memory; one fragment render per change, shared by every tab on the screen | Thousands per Node process |
+| Panels | 1 to 5, each polling every 5 to 15 minutes | Send cached PNG bytes (at most 90 KB) | Effectively unlimited |
+| Renders (M3) | At most one per screen per 30 s, and only when the input hash is new | Headless Chromium: hundreds of ms of CPU, a few hundred MB of RAM | **The only real bottleneck.** It is bounded by coalescing, the hash cache, and rendering only screens a device shows: at most 2 renders a minute per screen, whatever the write rate. |
+| Query re-runs (M5) | A few a minute | At most 3 s each (statement timeout), with a row cap | A reader pool of 2 caps the concurrency |
+| Postgres connections | The app pool (10), LISTEN (1), the reader pool (2) | n/a | The default `max_connections` is 100 |
+
+## 6. Analytics and time series (B16)
+
+Agents push **summaries**: a daily KPI snapshot, a metrics tile every 5 to 15 minutes, a
+digest every hour.
+
+- **History volume.** Even the worst case in §1.5 (30 metrics widgets changing every 5
+  minutes) holds about 260,000 raw rows and half a million hourly rollup rows.
+- **Query speed.** Plain Postgres answers "30 daily points for this key" from the
+  `(key, written_at)` index, or from the rollups, in milliseconds.
+
+| | **Plain Postgres 17 (recommended)** | TimescaleDB | ClickHouse |
+|---|---|---|---|
+| What it is | What we already run | A Postgres extension: hypertables (automatic time partitions), continuous aggregates, compression, retention policies | A separate columnar OLAP database |
+| Running it | Nothing new | Swap `postgres:17` for Timescale's image and upgrade the extension with each Postgres release. Compression and continuous aggregates are under the Timescale License: free to self-host, but not OSI open source. | A second stateful service with its own memory floor, a different SQL dialect, a sync pipeline from Postgres, and two query paths for widgets |
+| Tools | Indexes, `date_bin()`, `generate_series()` to fill gaps, views; materialized views or rollup tables when needed | The same, plus `time_bucket()`, compression and automatic downsampling | Columnar scans over billions of rows |
+| Worth it when | Now, and up to tens of millions of history rows | Raw high-frequency samples arrive (many hosts every 10 s, about 100 million rows), or hand-made rollups get tedious | Raw product-analytics events at scale. Even then, Umami or PostHog already store them, and we would read their summaries. |
+
+**What we do now to keep options open:**
+
+- **History's primary key starts with `written_at`.** Native partitioning or a hypertable
+  needs no schema change.
+- **Saved SQL goes through the `data` views.** Storage can change underneath them.
+- **Metric values already roll up hourly and daily** (§1.5). That is the hand-made
+  version of Timescale's continuous aggregates.
+- **Other rollups come later, if needed.** If a widget query passes about 100 ms, add
+  one: a `materialized view` refreshed `concurrently` by the query runner after relevant
+  writes, or a rollup table kept up to date by a trigger.
+
+## 7. Query-bound widgets and safety (M5)
+
+### 7.1 Read-only role (B17)
+
+Saved SQL comes from an LLM, so it is **untrusted**. It runs on its own connection pool
+that **logs in** as `dashboard_reader`.
+
+It never runs under `SET ROLE` on the app's pool. A `SELECT` can call
+`set_config('role', …)` and switch back to the session user, so `SET ROLE` is no boundary.
+
+```sql
+-- Migration (no secret):
+create role dashboard_reader nologin noinherit nocreatedb nocreaterole connection limit 3;
+revoke all on schema app, public from public;
+grant usage on schema data to dashboard_reader;
+grant select on all tables in schema data to dashboard_reader;
+alter default privileges in schema data grant select on tables to dashboard_reader;
+-- run via format() with current_database():  revoke temporary on database <db> from public;
+alter role dashboard_reader set default_transaction_read_only = on;
+alter role dashboard_reader set statement_timeout = '3s';
+alter role dashboard_reader set idle_in_transaction_session_timeout = '5s';
+alter role dashboard_reader set temp_file_limit = '64MB';   -- the role can't raise this one
+alter role dashboard_reader set work_mem = '16MB';
+-- Startup (secret from the environment):  alter role dashboard_reader login password $QUERY_DB_PASSWORD
+```
+
+- **Allowed schemas.** The yaml's `query.schemas` lists them (default `[data]`). The app
+  grants `usage` and `select` on each one.
+- **Never allowed:** `app`. The views in `data` expose what is safe, and they run with the
+  owner's rights.
+- **Table comments matter.** `describe_data` returns `comment on` text, which is the
+  agent's documentation, so encourage users to comment their `data` tables.
+
+### 7.2 Running a query, every time
+
+1. **Parse.** `libpg-query` (Postgres's real parser, compiled to WASM) must find exactly
+   one `SelectStmt`. Otherwise the agent gets a clear error: "only a single SELECT or WITH
+   … SELECT".
+2. **Begin.** `begin read only; set local statement_timeout = '3s'`.
+3. **Execute.** Use the extended protocol, which rejects multiple statements, through a
+   cursor that fetches `max_rows + 1` rows. The default `max_rows` is 500 (enough for a
+   year-long heatmap). Results are capped at 256 KiB.
+4. **Cancel from the client.** The app also cancels at 5 s, so SQL that resets its own
+   timeout still ends.
+5. **Commit and validate.** Commit, map rows to a payload (§7.3), merge in `static`, then
+   validate with the kind's schema.
+6. **Write.** If the result hash differs from `last_result_hash`, write it through
+   `WidgetService` as source `query`. Otherwise only refresh `written_at`, so the widget
+   doesn't go stale.
+7. **On failure** the widget keeps its last good payload. The run records `last_error`,
+   and the widget goes stale visibly if failures continue.
+
+Data-modifying CTEs fail twice over: the transaction is read-only, and the role has no
+write grants.
+
+### 7.3 Rows to payload
+
+The column names follow each kind's row shape. `list_widget_kinds` returns these shapes,
+so the agent knows what to `select`.
+
+| Kind | Columns (`?` = optional) | One payload is built from |
+|---|---|---|
+| text | `headline`, `body?` | The first row |
+| list | `text`, `due?`, `done?`, `priority?` | Each row is an item |
+| agenda | `title`, `start`, `end?`, `location?`, `status?` | Each row is an event |
+| digest | `source`, `text`, `priority?`, `at?`, `count?` | Each row is an item |
+| metrics | `label`, `value`, `unit?`, `delta?`, `id?`, `good?`, `warn_at?`, `alert_at?` | Each row is a tile |
+| chart | `x`, `y`, `series?` | Rows grouped by `series` into series |
+
+Fixed parts such as `title`, chart `type` and `y.unit` come from `static`.
+
+### 7.4 Re-running when the data changes (B19)
+
+- **Dependencies.** At save time, `EXPLAIN (FORMAT JSON)`, run as the reader, lists the
+  base relations the query reads. Views are expanded, so `data.widget_history` resolves
+  to `app.widget_history`. The result is stored in `depends_on`.
+- **Change triggers.** For each `data` table in `depends_on`, the app makes sure this
+  trigger exists, wherever it has the right to create it:
+
+  ```sql
+  create trigger notify_changed
+    after insert or update or delete or truncate on data.homelab_disk
+    for each statement execute function app.notify_table_changed();  -- pg_notify('table_changed', 'data.homelab_disk')
+  ```
+
+  Changes to `app.widget_history` come from `widget_changed`, so no extra trigger is
+  needed.
+- **Periodic re-run.** Every query widget also re-runs on its `refresh` (default 15
+  minutes). That covers SQL that depends on time (`now()`, `current_date`) and tables the
+  app can't put triggers on.
+- **Throttling.** Each widget waits 5 s after a change and runs at most every 10 s. The
+  result hash in step 6 keeps unchanged results from causing renders.
+
+### 7.5 Placing an agent's widget (B20)
+
+`save_query_widget` may pass `place: {screen, slot}`. That only works for a slot the yaml
+declares `open: true`. The placement is stored in `app.placements`. A slot that isn't
+open, or is already taken, gets 409 unless the call sets `replace: true`.
+
+| Option | Verdict |
+|---|---|
+| **Agents fill only `open` slots, stored in the DB (recommended)** | The yaml stays in charge, and agents can still finish the "plain words to widget" flow on their own |
+| Agents never place; the user adds the key to the yaml | Safe, but the flow stops halfway |
+| The server rewrites `dashboard.yaml` | Loses comments and formatting; two writers on one file |
+
+## 8. Contracts for later milestones
+
+### 8.1 Renderer (M3): the contract only
+
+```ts
+type Palette = "bw" | "gray4" | "bwr" | "bwy";
+interface DeviceProfile {
+  width: number; height: number;          // from the device's Width/Height headers, else the yaml
+  palette: Palette;
+  format: "png" | "bmp";                  // bmp: 1-bit only, for old firmware
+  maxBytes: number;                       // TRMNL OG: 90,000
+}
+interface RenderInput { screen: string; profile: DeviceProfile; }
+interface RenderResult {
+  inputHash: string;                      // sha256, hex
+  imageHash: string;                      // sha256 of the bytes, hex
+  contentType: "image/png" | "image/bmp";
+  bytes: Uint8Array;
+}
+interface Renderer { render(input: RenderInput): Promise<RenderResult>; }
+```
+
+- **Determinism.** The same `inputHash` always gives the same bytes. A test asserts it.
+- **What the input hash covers:**
+  - the renderer version and the screen's config, including layout, widgets and palette;
+  - for each slot, the key, `revision` and stale state;
+  - the **text of the age label** (coarse steps such as "<1h", "2h", "1d"; the exact steps
+    come from the e-ink design), not the clock;
+  - the date if the screen shows one;
+  - the device profile.
+- **Caching in two levels.** The input hash skips Chromium when nothing visible changed.
+  The image hash becomes the device `filename` (§8.2), so identical bytes never cause a
+  redraw.
+- **Render mode.** The renderer loads
+  `/render/screens/{screen}?w=800&h=480&palette=bw&at=<iso>`. That URL serves a static
+  page with no SSE, no animation, local fonts and no requests outside the app's origin.
+  The renderer blocks every other request.
+- **Size check.** The PNG must fit `maxBytes`.
+  - A 1-bit 800x480 image is 48,000 bytes uncompressed, so it always fits.
+  - A 2-bit image is 96,000 bytes before compression, so a heavily dithered `gray4`
+    screen can exceed 90,000. The renderer must check the size, fall back to 1-bit, and
+    log it.
+
+### 8.2 TRMNL BYOS endpoints (M3)
+
+These were checked against TRMNL's docs on 2026-12-10:
+
+- [BYOS] https://docs.trmnl.com/go/diy/byos
+- [BYOD/S] https://docs.trmnl.com/go/diy/byod-s
+- [IM] https://docs.trmnl.com/go/diy/imagemagick-guide
+- [Screens] https://docs.trmnl.com/go/private-api/screens (the hosted API, for contrast)
+- [FW] https://github.com/usetrmnl/trmnl-firmware (README)
+
+[BYOS] says the full header list is in https://trmnl.com/api-docs/openapi.json. M3 checks
+that file.
+
+| Device call | Request headers | Our response |
+|---|---|---|
+| `GET /api/setup` (once, after Wi-Fi setup) | `ID` (MAC), `FW-Version`, `Model` (`og`) [BYOS] | `{"status": 200, "api_key", "friendly_id", "image_url", "message"}` [BYOS]. A MAC that isn't in the yaml gets `{"status": 404}`, which the firmware shows as "not registered" [FW]. |
+| `GET /api/display` (every wake) | `ID`, `Access-Token` (the `api_key`), `FW-Version` [BYOS]; also `Battery-Voltage`, `RSSI`, `Width`, `Height`, `Refresh-Rate` ("and more") [BYOS] | The fields below; telemetry goes to `devices` and `device_checkins` |
+| `POST /api/log` | `ID`, `Access-Token`; body `{"logs": [{"message": "…"}]}` [BYOS] | Stored in `device_logs`. M3 confirms the reply the firmware expects; plan on 204. |
+| `GET <image_url>` | none documented | The bytes from `app.renders` |
+
+`/api/display` response fields [BYOS]:
+
+| Field | Type | We send |
+|---|---|---|
+| `status` | number | `0` = show `image_url`. `202` = "not registered yet", and the device polls again in a few seconds. |
+| `image_url` | string | `<base>/api/images/<32 hex of image sha256>.png`: an unguessable capability URL, since the image fetch carries no documented auth header. Never logged in full. |
+| `filename` | string | `<16 hex of image sha256>-<10-digit unix time of that image's first render>`, 27 characters. See the notes below. |
+| `refresh_rate` | **number**, seconds | From the yaml (quiet hours in M6). It must be a JSON number: "a string such as `"900"` is read as 0" [BYOS]. |
+| `reset_firmware` | bool | Always `false`. `true` erases the panel's Wi-Fi credentials and key [BYOS]. |
+| `update_firmware`, `firmware_url` | bool, string | `false`, `null`. We don't host firmware. |
+| `special_function` | string | `"none"` |
+| `maximum_compatibility`, `temperature_profile` | optional | Omitted (they default) |
+
+Notes on `filename`:
+
+- **It is the panel's cache key.** "When a response names a file it already has, it shows
+  that copy and downloads nothing" [BYOS]. So the same bytes mean no download and no
+  redraw.
+- **It is at most 31 characters, in the suggested `<name>-<id>-<unix time>` shape**
+  [BYOS]. We keep that shape because the page also mentions cleaning up saved images by a
+  10-digit timestamp suffix. That sentence is unclear, so following the shape is the safe
+  choice.
+
+Image formats [BYOS], [IM]:
+
+| Model | Size | Formats | Grays | Largest file |
+|---|---|---|---|---|
+| TRMNL OG (`og`) | 800x480 | PNG, JPEG, 1-bit BMP [BYOS] | 2 or 4 [BYOS]; 2-bit PNG needs firmware 1.6.0 or later [IM] | 90,000 bytes. "Our firmware won't draw anything larger" [IM]. |
+| TRMNL X (`x`) | 1872x1404 | PNG, JPEG | 16 | 750,000 bytes |
+
+- **How the device decodes.** The decoder follows the `Content-Type`: `image/png` is PNG,
+  `image/jpeg` is JPEG, anything else is read as BMP. A BMP must be exactly 800x480 at 1
+  bit per pixel [BYOS].
+- **Firmware versions.** BMP3 and PNG are native from firmware 1.5.2 [IM].
+- **A conflict.** [BYOD/S] says "BMP for the legacy OG model". That conflicts with the
+  more specific [BYOS] and [IM], which we follow.
+- **Our plan:**
+  - `bw`: a 1-bit PNG (the default);
+  - `format: bmp` per device, for old firmware;
+  - `gray4`: a 2-bit PNG, which needs firmware 1.6.0 or later.
+- **Image size.** Render at the `Width` x `Height` the device sends: "Render each image at
+  the size the device sends in its `Width` + `Height` headers" [BYOS].
+
+Other rules:
+
+- **Pointing a panel at us.** Set the base URL to our server in the Wi-Fi captive portal
+  [BYOD/S].
+  - Plain HTTP is normal for BYOS; for TLS, put a reverse proxy such as Caddy in front
+    [BYOS].
+  - `image_url` must be absolute and reachable from the panel. The base comes from
+    `PUBLIC_BASE_URL`, falling back to the request's `Host`.
+- **Device auth.** `Access-Token` is looked up by SHA-256, and `ID` must match that
+  device's MAC.
+- **Unknown or invalid token.** The hosted API answers
+  `{"status": 500, "error": "Device not found", "reset_firmware": true}` [Screens]. We
+  send the same **with `reset_firmware: false`**, so a misconfiguration never wipes a
+  panel. M3 checks the firmware's behavior (HTTP code, retry timing) with the curl
+  simulator.
+- **Setup (B22).** Only MACs listed under `devices:` in the yaml get a key. Each
+  `/api/setup` call issues a new key and invalidates the old one. Unknown MACs are logged
+  by `friendly_id` with a hint to add them.
+  - The alternative is a pairing window: setup is accepted only for N minutes after
+    `cli device pair <name>`. That is stricter against a LAN host faking a MAC, at the
+    cost of one more step.
+
+## 9. Config
+
+### 9.1 `dashboard.yaml` schema
+
+It is validated with zod and shown here as TS types. The repo ships
+`dashboard.example.yaml`; the real `dashboard.yaml` is gitignored.
+
+```ts
+type DashboardConfig = {
+  version: 1;
+  timezone: string;                          // IANA name; default "UTC"
+  defaults?: { stale_after?: Duration; refresh?: Duration };
+  palettes?: Record<string, {                // extends the built-ins: bw, gray4, bwr, bwy
+    base: "bw" | "gray4" | "bwr" | "bwy";
+    roles?: Partial<Record<"ink" | "paper" | "accent" | "alert",
+      { color: "black" | "white" | "gray1" | "gray2" | "red" | "yellow";
+        pattern?: "solid" | "dots" | "hatch" | "checker"; weight?: "normal" | "bold" }>>;
+  }>;
+  widgets: Record<string, {                  // widget id → definition
+    kind: Kind;
+    key?: string;                            // push binding (or a key fed by an agent-saved query)
+    query?: { sql: string; refresh?: Duration; static?: object };  // a query binding owned by the yaml
+    title?: string;
+    stale_after?: Duration;
+    options?: Record<string, unknown>;       // kind-specific display options, e.g. hide_done
+  }>;                                        // exactly one of key | query
+  screens: Record<string, {
+    layout: "full" | "halves_horizontal" | "halves_vertical" | "quadrants";  // more from the e-ink design
+    title?: string;
+    slots: ({ widget: string } | { open: true })[];   // in reading order
+  }>;
+  devices?: Record<string, {
+    mac: string;
+    model?: "og" | "x";                      // default "og"
+    palette?: string;                        // default "bw"
+    format?: "png" | "bmp";                  // default "png"
+    screen: string;                          // M6: or playlist
+    refresh: Duration;                       // becomes refresh_rate in seconds
+    quiet_hours?: { from: string; to: string; refresh: Duration };  // M6
+  }>;
+  query?: { schemas?: string[]; max_rows?: number; statement_timeout?: Duration; samples?: boolean };
+  retention?: { history?: Duration; rules?: { keys: string; keep: Duration }[] };
+};
+```
+
+```yaml
+# dashboard.example.yaml (synthetic)
+version: 1
+timezone: UTC
+widgets:
+  agenda:    { kind: agenda,  key: calendar.today, title: Today, stale_after: 2h }
+  reminders: { kind: list,    key: reminders.today, stale_after: 6h }
+  inbox:     { kind: digest,  key: mail.digest, stale_after: 90m }
+  disk:
+    kind: metrics
+    query:
+      sql: >-
+        select host as label, used_pct as value, '%' as unit, 'down' as good,
+               80 as warn_at, 90 as alert_at
+        from data.homelab_disk order by host
+      static: { title: Disks }
+    stale_after: 30m
+screens:
+  morning:
+    layout: quadrants
+    slots: [{ widget: agenda }, { widget: reminders }, { widget: inbox }, { open: true }]
+devices:
+  kitchen:
+    mac: "00:00:5E:00:53:01"     # RFC 7042 documentation range
+    screen: morning
+    refresh: 15m
+```
+
+### 9.2 Config and DB (B23)
+
+| Thing | Owner | Lives in |
+|---|---|---|
+| Screens, layouts, slots, widget definitions (kind, binding, title, `stale_after`), palettes | The user | yaml |
+| Widget data and its history | Writers | DB |
+| Tokens and sources | The CLI | DB (hashed) |
+| Device assignment, palette, refresh, quiet hours | The user | yaml |
+| Device identity, `api_key`, telemetry, logs | The server | DB, synced to the yaml by `name` and `mac` |
+| Query widgets | The user (`origin: config`) or agents (`origin: agent`) | yaml, synced into the DB; or the DB only |
+| Agent placements | Agents | DB overlay, only on `open` slots |
+| Rendered images | The server | DB cache |
+
+How the two relate:
+
+- **The yaml is desired state, and the DB never overrides it.**
+- **Keys can exist on one side only.** A key in the yaml without data renders the empty
+  "waiting for data" state. Data under a key no screen uses is kept, and `list_widgets`
+  reports it as unbound.
+- **Syncing on load.** Devices are upserted by `mac` and marked removed when they leave
+  the yaml. Yaml query widgets are upserted with `origin = 'config'` and deleted when they
+  leave the yaml. Agent-saved widgets are never touched by the sync.
+- **Hot reload.** The app watches the file. A change is validated, then swapped in
+  atomically and announced as a `config` event: tabs reload, and device screens get new
+  input hashes. An invalid file keeps the old config, logs every problem with its path,
+  and shows a banner on the page.
+- **When a settings page arrives (Later),** the layout moves into the DB and the yaml
+  becomes import and export. That is out of scope now.
+
+## 10. Security
+
+**The threat model.** This is a LAN service. The realistic risks:
+
+- **Other devices on the LAN.**
+- **Agents that are semi-trusted.** An agent summarising mail can be prompt-injected.
+- **SQL written by an LLM**, which is untrusted.
+- **Personal data in payloads:** calendar entries, mail subjects.
+
+The design answers these as follows:
+
+- **Tokens.** Writer tokens and device keys are 32 random bytes or more. Only their
+  SHA-256 is stored, and they are shown once.
+  - `.env` holds only the Postgres passwords: the app's, and `QUERY_DB_PASSWORD`.
+  - Postgres is not published on a host port (the scaffold already does this).
+- **Escaping.** Every payload string is escaped in templates. LiquidJS doesn't escape by
+  default, so M2 must set `outputEscape: "escape"`. An injected agent can therefore only
+  put odd text on the wall, never markup or requests. Strict schemas refuse unknown
+  fields.
+- **Query widgets** run under the boundary in §7.
+- **Sample rows.** `describe_data` sample rows go to whatever model provider the agent
+  uses, so `query.samples: false` turns them off.
+- **The page (B24).** It is open on the LAN by default. If `VIEW_TOKEN` is set, the page,
+  the SSE stream and fragments need it, once per browser through a cookie.
+  - Exposing the page outside the LAN is the reverse proxy's job (auth plus TLS), and the
+    docs say so.
+  - `ALLOWED_HOSTS` blocks DNS-rebinding requests from browsers.
+  - The ingest API uses bearer tokens and no cookies, so it isn't open to CSRF.
+- **MCP.** The `Origin` check and per-source tokens (§4).
+
+**Rate limits.** These live in an in-memory token bucket (there is one process). Every
+number is configurable.
+
+| What | Limit | Over it |
+|---|---|---|
+| Writes per source (HTTP and MCP) | 120 a minute, bursts of 30 | 429 and `Retry-After` |
+| Failed auth per client IP | 10 a minute | 429. Mostly to keep logs quiet: 190-bit tokens can't be guessed. |
+| `preview_query` and `save_query_widget` per source | 10 a minute | 429 |
+| `/api/display` per device | 1 every 10 s | Serve the last response |
+| SSE connections | 50 in total | 503 |
+| Request body | 64 KiB | 413 |
+
+**Never log:**
+
+| Never | Log instead |
+|---|---|
+| `Authorization` and `Access-Token` headers, tokens, `api_key` in setup responses | The source name, the device name |
+| `DATABASE_URL`, passwords, the `alter role … password` statement | n/a |
+| Payload contents (mail subjects, calendar titles) | Key, kind, size and revision |
+| Rows returned by queries, `describe_data` samples | Row count and duration |
+| Full `image_url`s and image paths (they are capability URLs) | The first 8 characters of the hash |
+| MAC addresses at `info` level | The device name; the MAC only on an unknown-MAC setup |
+| The query-string `token` if option B12-B is ever used | A redacted path |
+
+Saved SQL text is logged only at `debug`: it can contain literals the user considers
+private.
+
+## 11. Open questions for you
+
+1. **MCP auth (B12).** Can OpenBot's MCP server settings send a custom `Authorization`
+   header? If not, we need option B (a token in the path). Also, which MCP protocol
+   version does OpenBot speak (2025-11-25 or 2026-07-28)? M4 checks both on your
+   machine, but you may already know.
+2. **Source granularity (B3).** One token per OpenBot agent (clear provenance, more
+   setup), or one shared `openbot` token with `actor` telling agents apart?
+3. **Page access (B24).** Is "open on the LAN, with an optional `VIEW_TOKEN`" right? Or
+   should the page always need a token, since it shows personal data?
+4. **History (B4, B5).** Are these defaults right: raw changes for 30 days, hourly
+   metric rollups for 180 days, daily ones for 5 years?
+5. **Other databases.** Should query widgets read other databases on the same Postgres
+   server, such as a self-hosted Umami? That needs `postgres_fdw` or a per-source
+   connection, and is not in this design yet.
+6. **Agent placement (B20).** Do you want agents to fill `open` slots on their own, or
+   always place widgets yourself?
+7. **Device setup (B22).** Open setup for listed MACs, or a pairing window you start from
+   the CLI?
+8. **Text limits (§2.2).** These are waiting on the mockups. Also, should emoji be
+   allowed? It depends on font coverage on a 1-bit panel; the e-ink design decides.
+9. **Timezone.** Is one global `timezone` enough, or do you want it per screen?
+
+[mcp-http]: https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http
+[mcp-auth]: https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization
