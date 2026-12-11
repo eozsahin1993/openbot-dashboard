@@ -2,7 +2,7 @@
 
 > **Status:** proposal for review (task D1). No feature code depends on it yet.
 >
-> **How to review:** every real choice has an ID, **B1** to **B27**. Reply "B7: yes" or
+> **How to review:** every real choice has an ID, **B1** to **B28**. Reply "B7: yes" or
 > "B7: option B", or comment on the line. The text limits come from the e-ink design
 > (`docs/design/eink.md`, PR #3).
 
@@ -42,6 +42,7 @@ migrations.
 | B25 | Panel refresh | Event-aware: every `/api/display` picks the next wake from the base interval, upcoming times in the data and quiet hours, clamped per device. The image for that wake is rendered ahead. | A fixed interval per device |
 | B26 | Draft and publish | Agent edits go to one shared draft. `publish_dashboard` makes them live. Previews render the draft. | Edits go live at once, with undo only |
 | B27 | Revisions and limits | Every draft edit and publish is a revision, with `undo` and `restore_revision`. Per-source caps on screens, keys, edits and previews. | No layout history |
+| B28 | Raw rows into `data` | Both, phased. First `POST /api/v1/data/{table}/rows` and the `write_rows` tool (bearer tokens, validated, the same change events), with tables declared through the API. Later an opt-in `dashboard_ingest` role for tools that speak Postgres. | API only; a database role only |
 
 ## Overview
 
@@ -133,7 +134,7 @@ Versions were checked on npm on 2026-12-10.
 | Schema | Holds | Who reads it |
 |---|---|---|
 | `app` | All internal tables: tokens, widget data, history, devices, renders | The app's own role only |
-| `data` | Views over `app` that expose only safe columns, plus tables that scripts create for query widgets (for example `data.homelab_disk`) | The app and the read-only `dashboard_reader` role (§7) |
+| `data` | Views over `app` that expose only safe columns, plus raw tables for query widgets (for example `data.homelab_disk`), declared through the API or made by an ingest tool (§3.5) | The app and the read-only `dashboard_reader` role (§7) |
 | `public` | Only `schema_migrations` (the scaffold's runner) | The app |
 
 The views are a **stable contract** for SQL that an agent writes once and saves. Internal
@@ -371,7 +372,7 @@ payload's canonical JSON (RFC 8785).
   | M1 | Schemas, `sources` (with the reserved rows), `widget_data`, `widget_history`, the trigger, `metric_rollups`, and the views `data.widget_history`, `data.metric_points`, `data.metric_hourly` and `data.metric_daily` |
   | M2 | `dashboard_revisions`, `dashboard_state` |
   | M3 | `devices`, `device_checkins`, `device_logs`, `renders`, `data.device_checkins` |
-  | M5 | `query_widgets`, the `dashboard_reader` role (NOLOGIN) and its grants, `app.notify_table_changed()` |
+  | M5 | `query_widgets`, `data_tables`, the `dashboard_reader` and `dashboard_ingest` roles (NOLOGIN) and their grants, `app.notify_table_changed()` |
 
   Numbers are taken at merge time; the scaffold's rule is to renumber on a clash.
 - **No secrets in migrations.** A migration creates `dashboard_reader` as NOLOGIN. At
@@ -389,6 +390,7 @@ payload's canonical JSON (RFC 8785).
 | `widget_history` (raw changes) | 30 days. Per key glob in settings, e.g. `homelab.*: 3d` for a chatty script, or `calendar.*: 365d` | The in-process job, under an advisory lock, deleting in batches of 10,000 by `written_at` |
 | `metric_rollups`, hourly | 180 days | Every hour, the job buckets the last hour's metric changes with `date_bin()` and carries values forward. Only `metrics` widgets roll up, because their values are numbers; text kinds have nothing to average. |
 | `metric_rollups`, daily | 5 years | Built from the hourly rows once a day |
+| `data` tables with a declared `retain` | As declared, by their time column | The same job |
 | `device_checkins` | 90 days | The same job |
 | `device_logs` | 30 days | The same job |
 | `renders` | The latest 10 per screen and profile, plus every image a device currently shows | The same job |
@@ -704,7 +706,9 @@ prefix keeps ours apart from them.
   | Scope | Allows | Typical holder |
   |---|---|---|
   | `widgets:read` | `get_widget`, `list_widgets`, `list_widget_kinds` | Any agent |
-  | `widgets:write` | `update_widget`, `delete_widget` (data-write) | Data agents, scripts |
+  | `widgets:write` | `update_widget`, `delete_widget` (widget data) | Data agents, scripts |
+  | `data:write` | `write_rows`: append or upsert raw rows (§3.5) | Pipelines, exporters, routines |
+  | `data:define` | `define_table`: create a `data` table or add columns | You, or a trusted agent |
   | `queries:write` | `preview_query`, `save_query_widget` (M5) | An analytics agent |
   | `dashboard:read` | `list_layouts`, `list_screens`, `preview_screen`, `list_revisions` | Any agent |
   | `dashboard:edit` | Draft edits, `undo`, `restore_revision`, `discard_draft` (dashboard-admin) | A "designer" agent |
@@ -818,6 +822,77 @@ Content-Type: application/problem+json
 | 429 | `rate_limited` | Comes with `Retry-After` (§10) |
 | 503 | `unavailable` | Postgres is down |
 
+### 3.5 Raw rows into `data` (B28)
+
+Query widgets read tables in `data`. Outside pipelines need a way to fill those tables: a
+cron job, a homelab exporter, an OpenBot routine holding raw numbers.
+
+| Option | For | Against |
+|---|---|---|
+| (a) An HTTP endpoint and an MCP tool | No database credentials. Rows are validated and get problem+json errors. The same tokens, limits and change events. Works from curl and agents. | Tools that only speak Postgres need a small adapter, though Telegraf's HTTP output can post JSON. |
+| (b) A `dashboard_ingest` LOGIN role, write-only to `data` | Point Telegraf, a Python script or dbt straight at Postgres | Postgres must be published on the LAN (compose keeps it private today). No validation beyond column types. One more password. |
+| **(c) Both, phased (recommended)** | (a) is the default path. (b) is opt-in for tools that only speak Postgres. | Two paths to document |
+
+The reason for (c): without (b), people who want direct SQL writes would point their tools
+at the compose superuser. A narrow role is safer than that. (b) stays off unless
+`INGEST_DB_PASSWORD` is set and a compose override publishes the Postgres port.
+
+**(a) The endpoint.** Its MCP counterparts are `define_table` and `write_rows` (§4.3).
+
+- **Declare a table** with `PUT /api/v1/data/{table}` (scope `data:define`):
+
+  ```json
+  { "columns": { "host": "text", "used_pct": "double", "free_gb": "double" },
+    "primary_key": ["host"], "time_column": null, "retain": "90d",
+    "comment": "Disk use per host, from the nightly exporter" }
+  ```
+
+  - **Types:** `text`, `integer`, `bigint`, `double`, `numeric`, `boolean`,
+    `timestamptz`, `date` and `jsonb`.
+  - **Time column.** Without a `time_column`, the server adds
+    `ingested_at timestamptz not null default now()` and uses it.
+  - **What the server does:** it generates the DDL (no SQL from the caller), adds the
+    `table_changed` trigger (§7.4) and grants `select` to `dashboard_reader`. Comments
+    become what `describe_data` shows.
+  - **Repeat calls are additive only:** a new column must be nullable. Dropping or
+    retyping a column is a CLI or by-hand job.
+- **Write rows** with `POST /api/v1/data/{table}/rows` (scope `data:write`):
+
+  ```json
+  { "mode": "upsert", "rows": [ { "host": "host-a", "used_pct": 71.5, "free_gb": 812 } ] }
+  ```
+
+  - `mode: "append"` inserts the rows. `mode: "upsert"` needs a primary key.
+  - **Validation:** rows are checked against the table's columns, read from the catalog.
+    An unknown column or a wrong type gets a 422 at a path like `/rows/3/used_pct`.
+  - **Limits:** at most 1,000 rows and 1 MiB a request.
+  - **One transaction per request,** so it causes one change event, and only the query
+    widgets that read that table re-run.
+  - **The response** is `{inserted, updated, warnings}`.
+- **`GET /api/v1/data`** lists the tables with their columns, the same as `describe_data`
+  without sample rows.
+
+**(b) The role.** Its migration (no secret) looks like this:
+
+```sql
+create role dashboard_ingest nologin noinherit connection limit 5;   -- LOGIN + password at startup, only if INGEST_DB_PASSWORD is set
+grant usage, create on schema data to dashboard_ingest;
+grant select, insert, update, delete on all tables in schema data to dashboard_ingest;
+alter default privileges in schema data grant select, insert, update, delete on tables to dashboard_ingest;
+alter default privileges for role dashboard_ingest in schema data grant select on tables to dashboard_reader;
+alter role dashboard_ingest set statement_timeout = '30s';
+-- no rights on app, and no rights on the data views (they are owned by the app and stay read-only)
+```
+
+**How `data` tables get created, and who owns them.** `app.data_tables` keeps one row per
+table: name, origin, time column, `retain`, `created_by` and `created_at`.
+
+| How it was created | Owner role | Who changes it |
+|---|---|---|
+| Declared through the API or `define_table` (origin `declared`) | The app's role | The API, additively; the CLI for drops |
+| By hand, or by a tool over (b) (origin `external`) | `dashboard_ingest`, or whoever created it | That tool. The app finds such tables in the catalog, adds its `table_changed` trigger, and the API can write to them too, validated against the catalog. |
+| The app's views (`data.widget_history`, `data.metric_points`, …) | The app's role, through migrations | Migrations only. Writes get 409 `read_only_table`. |
+
 ## 4. MCP server for OpenBot agents (M4)
 
 ### 4.1 Transport (B12)
@@ -874,6 +949,8 @@ unknown tools stay JSON-RPC errors.
 | `update_widget` | `WidgetWrite & { key }` | `{ key, revision, created, changed, written_at, warnings[] }` | idempotent |
 | `get_widget` | `{ key }` | `{ key, kind, version, payload, source, actor, revision, written_at, changed_at, stale }` | readOnly |
 | `delete_widget` | `{ key }` | `{ key, deleted: boolean }` | destructive, idempotent |
+| `define_table` *(M5)* | `{ table, columns, primary_key?, time_column?, retain?, comment? }` | `{ table, created, added_columns[] }` (§3.5) | idempotent |
+| `write_rows` *(M5)* | `{ table, mode: "append" \| "upsert", rows }` | `{ inserted, updated, warnings[] }` (§3.5) | idempotent when upserting |
 | `describe_data` *(M5)* | `{ table? }` | `{ tables: [{ name, comment, row_estimate, columns: [{name, type, comment}], sample_rows? }] }`: only what `dashboard_reader` can see | readOnly |
 | `preview_query` *(M5)* | `{ sql, kind, static? }` | `{ columns, rows (first 20), row_count, truncated, duration_ms, payload?, errors?, preview_url? }` | readOnly |
 | `save_query_widget` *(M5)* | `{ key, kind, sql, static?, refresh?, place?: {screen, slot} }` | `{ key, depends_on, revision, placed, warnings[] }` | idempotent |
@@ -1657,6 +1734,9 @@ The design answers these as follows:
   put odd text on the wall, never markup or requests. Strict schemas refuse unknown
   fields.
 - **Query widgets** run under the boundary in §7.
+- **Raw rows (§3.5).** The API path needs no database credentials. The opt-in
+  `dashboard_ingest` role can write only to `data`, and Postgres stays unpublished
+  unless you turn that role on.
 - **Sample rows.** `describe_data` sample rows go to whatever model provider the agent
   uses, so `query.samples: false` turns them off.
 - **The page (B24).** It is open on the LAN by default. If `VIEW_TOKEN` is set, the page,
@@ -1680,6 +1760,7 @@ number is configurable.
 | Writes per source (HTTP and MCP) | 120 a minute, bursts of 30 | 429 and `Retry-After` |
 | Failed auth per client IP | 10 a minute | 429. Mostly to keep logs quiet: 190-bit tokens can't be guessed. |
 | `preview_query` and `save_query_widget` per source | 10 a minute | 429 |
+| `write_rows` per source | 120 requests a minute, at most 1,000 rows each | 429 |
 | Dashboard edits per source | 60 a minute | 429 |
 | `preview_screen` per source | 10 a minute (each one may start Chromium) | 429 |
 | `/api/display` per device | 1 every 10 s | Serve the last response |
