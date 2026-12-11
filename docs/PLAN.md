@@ -175,7 +175,7 @@ The LLM writes the query once and then stays out of the refresh loop.
 
 | # | Work | Depends on | Done when |
 |---|---|---|---|
-| M0 | Scaffold: TS project, docker compose (postgres + app), SQL migrations, CI (lint, typecheck, tests against a Postgres service), `.env.example`, CLAUDE.md, MIT license | n/a | `docker compose up` gives a healthy app; CI is green |
+| M0 | Scaffold: TS project, docker compose (postgres + app), SQL migrations, CI (lint, typecheck, tests against a Postgres service), `.env.example`, CLAUDE.md, Apache-2.0 license | n/a | `docker compose up` gives a healthy app; CI is green |
 | M1 | Data and ingest: `widget_data` + `widget_history`, the widget-kind schemas, PUT/GET/DELETE API, bearer auth, `pg_notify` | M0 | API tests pass; an invalid payload gets a 422 that explains the problem |
 | M2 | Page: `dashboard.yaml` loader, layouts, Liquid + TRMNL CSS templates for each kind, live updates over SSE | M0 (fixtures stand in for M1) | Browser screenshots of every widget kind and layout are in the PR |
 | M3 | TRMNL: Chromium screenshot → dithered PNG on change, BYOS endpoints (`/api/setup`, `/api/display`, `/api/log`), `devices`, a curl device simulator | M2 | The simulator gets the image; then a real-panel check on the user's device |

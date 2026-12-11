@@ -43,4 +43,4 @@ npm run typecheck
 
 ## License
 
-[MIT](LICENSE)
+[Apache-2.0](LICENSE)
