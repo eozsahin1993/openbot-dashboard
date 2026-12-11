@@ -1,0 +1,39 @@
+# Weekly dependency updates, grouped so each ecosystem opens one pull request a week.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "chore(deps)"
+      prefix-development: "chore(deps-dev)"
+    groups:
+      # Minor and patch updates together; a major update comes on its own, since it can break.
+      npm-minor-and-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "ci"
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /apps/server
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "build"
+    groups:
+      docker:
+        patterns: ["*"]
+    ignore:
+      # A new Node major also means changing .nvmrc, "engines" and CI: do that by hand.
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]
