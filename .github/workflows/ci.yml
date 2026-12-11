@@ -39,6 +39,7 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: npm
+      # The root scripts run across every workspace.
       - run: npm ci
       - run: npm run lint
       - run: npm run typecheck
@@ -51,7 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Build the image
-        run: docker build --tag openbot-dashboard:local .
+        run: docker build --file apps/server/Dockerfile --tag openbot-dashboard:local .
       - name: Start the compose stack
         run: |
           cp .env.example .env

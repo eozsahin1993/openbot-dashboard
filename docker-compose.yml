@@ -19,7 +19,9 @@ services:
       start_period: 10s
 
   app:
-    build: .
+    build:
+      context: .
+      dockerfile: apps/server/Dockerfile
     image: openbot-dashboard:local
     restart: unless-stopped
     environment:

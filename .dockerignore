@@ -1,12 +1,10 @@
-.git
-.github
-node_modules
-dist
-coverage
-docs
-test
-.env
-.env.*
-dashboard.yaml
-*.log
-*.md
+# The build context is the repository root. Send only what apps/server/Dockerfile copies.
+*
+!package.json
+!package-lock.json
+!tsconfig.base.json
+!apps/server
+apps/server/node_modules
+apps/server/dist
+apps/server/coverage
+apps/server/test
