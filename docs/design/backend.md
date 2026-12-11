@@ -19,12 +19,12 @@ migrations).
 | B2 | Keys | Dotted lowercase keys (`calendar.today`), at most 128 characters. Pushed and query widgets share one namespace. | Free-form strings |
 | B3 | Source | The server sets the source to the token's name. Writers may add a self-reported `actor`. | Client-declared source header |
 | B4 | History | Changes only. A write whose payload hash matches the stored one only moves `written_at`: no history row, no notify. | Every write; content-addressed payloads |
-| B5 | Retention | Raw history for 30 days. Metric values also roll up to hourly buckets (kept 180 days) and daily buckets (kept 5 years). Per-key overrides in yaml; an in-process job. | Keep every raw row; partitions; pg_cron |
+| B5 | Retention | Raw history for 30 days. Metric values also roll up to hourly buckets (kept 180 days) and daily buckets (kept 5 years). Per-key overrides in settings; an in-process job. | Keep every raw row; partitions; pg_cron |
 | B6 | Kind versions | An integer version per kind. Writes default to the latest; older versions are upgraded on write. | Version in the kind name (`chart@2`); additive changes only |
 | B7 | Text limits | The hard limit is the largest slot's (422). Smaller slots give warnings, and templates clamp. | Truncate on the server |
 | B8 | Write semantics | `PUT` replaces the whole payload and is naturally idempotent. Optional `If-Match`, and `as_of` for ordering. | `PATCH` merge; `Idempotency-Key` header |
 | B9 | Errors | RFC 9457 `application/problem+json`, with `errors[]` carrying JSON Pointer paths | Ad-hoc `{error}` |
-| B10 | Tokens | Made with a CLI, shown once, stored as SHA-256, revocable | Tokens in `.env` |
+| B10 | Tokens | Made with a CLI, shown once, stored as SHA-256, revocable. Scopes keep writing data apart from editing and publishing the dashboard. | Tokens in `.env`; one all-powerful token |
 | B11 | Key ownership | Any token may write any key, unless the token has `key_prefixes` | The first writer owns a key |
 | B12 | MCP | Stateless Streamable HTTP at `/mcp` (spec 2026-07-28), with the same bearer tokens | OAuth 2.1; token in the URL path |
 | B13 | Change events | A row trigger calls `pg_notify` with ids only. One LISTEN connection, catch-up on reconnect. | Notify from app code; payload in the notification |
@@ -34,12 +34,14 @@ migrations).
 | B17 | Query isolation | A separate LOGIN role and pool (`dashboard_reader`), never `SET ROLE` | `SET ROLE` on the main pool |
 | B18 | Query results | Stored in `widget_data` under the widget's key, with the same validation and events | Run at render time |
 | B19 | Query re-runs | Statement-level triggers on `data` tables, plus a periodic re-run. Unchanged results are skipped by hash. | Interval polling only |
-| B20 | Agent placement | Agents may fill only the slots the yaml marks `open` (stored in the DB) | Agents never place; the server edits the yaml |
+| B20 | Dashboard authoring | Agents create and arrange screens through MCP tools (`create_screen`, `place_widget`, `assign_screen_to_device`, …). **`preview_screen` returns the panel's PNG as MCP image content**, so the agent sees exactly what the wall will show. The HTTP API offers the same operations. | Agents push data only; you edit the layout by hand |
 | B21 | Rendering | Changes mark a screen dirty and are coalesced into one render (2 s debounce, at most one render per screen per 30 s). An input hash skips Chromium; the output hash is the device `filename`. | One render per write; time-based re-render |
-| B22 | Device setup | Only MACs listed in the yaml get a key. Each setup call issues a new key. | Auto-register; pairing window |
-| B23 | Config vs DB | The yaml holds layout and devices. The DB holds data and runtime state. Hot reload. | Everything in the DB |
+| B22 | Device setup | Only registered MACs get a key, and you register them (CLI or yaml import), never an agent. Each setup call issues a new key. | Auto-register; pairing window |
+| B23 | Dashboard state | Screens, slots and device assignment live in the DB as one versioned document. `dashboard.yaml` is an optional seed, import and export: it seeds an empty DB, after which the DB wins. Operator settings stay in env or the file. | The yaml as the source of truth |
 | B24 | Page access | Open on the LAN by default, with an optional `VIEW_TOKEN` | Always require a login |
 | B25 | Panel refresh | Event-aware: every `/api/display` picks the next wake from the base interval, upcoming times in the data and quiet hours, clamped per device. The image for that wake is rendered ahead. | A fixed interval per device |
+| B26 | Draft and publish | Agent edits go to one shared draft. `publish_dashboard` makes them live. Previews render the draft. | Edits go live at once, with undo only |
+| B27 | Revisions and limits | Every draft edit and publish is a revision, with `undo` and `restore_revision`. Per-source caps on screens, keys, edits and previews. | No layout history |
 
 ## Overview
 
@@ -48,6 +50,8 @@ flowchart LR
   agents["OpenBot agents"] -- "MCP POST /mcp" --> mcp["MCP tools"]
   scripts["scripts, curl"] -- "PUT /api/v1/widgets/:key" --> api["ingest API"]
   mcp --> svc["WidgetService: auth, validate, upsert"]
+  mcp -- "authoring tools" --> dash["DashboardService: draft, publish, revisions"]
+  dash --> pg
   api --> svc
   svc --> pg[("Postgres 17")]
   pg -. "NOTIFY widget_changed, table_changed" .-> listen["one LISTEN connection"]
@@ -65,6 +69,8 @@ flowchart LR
 
 - **Every write goes through `WidgetService.write()`**: the HTTP API, MCP tools and the query
   runner all use it. So validation, history and events behave the same whatever the writer.
+- **Every layout change goes through `DashboardService`**: MCP authoring tools, the same
+  operations over HTTP, the CLI and yaml import (§4.4, §9).
 - **Consumers react to the bus, never to the request that caused the change.** A write
   from `psql` or a second app instance causes the same updates.
 - **Devices only read the render cache.** A poll never waits for Chromium, except on a
@@ -117,7 +123,7 @@ create table app.widget_data (
   actor         text check (length(actor) <= 64),
   revision      bigint not null default 1,       -- +1 per content change; the ETag
   as_of         timestamptz,                     -- the writer's "data as of" time (B8)
-  stale_after   interval,                        -- per-write override of the yaml value
+  stale_after   interval,                        -- per-write override of the slot's value
   next_update_at timestamptz,                    -- the writer's next planned push (B25)
   created_at    timestamptz not null default now(),
   changed_at    timestamptz not null default now(),  -- last content change
@@ -175,10 +181,10 @@ returning revision, changed_at = written_at as changed, created_at = written_at 
 The tables below arrive with later milestones.
 
 ```sql
--- M3: devices. Identity and telemetry live here; assignment lives in dashboard.yaml (B23).
+-- M3: devices. Identity and telemetry live here; assignment lives in the dashboard document (B23).
 create table app.devices (
   id               bigint generated always as identity primary key,
-  name             text not null unique,         -- its key under devices: in dashboard.yaml
+  name             text not null unique,         -- the device's name in the dashboard document
   mac              macaddr not null unique,
   api_key_hash     bytea unique,                 -- null until /api/setup (B22)
   friendly_id      text unique,                  -- 6 characters, shown on the panel at setup
@@ -190,7 +196,7 @@ create table app.devices (
   height           smallint,
   last_seen_at     timestamptz,
   last_filename    text,                         -- what the panel was last told to show
-  removed_at       timestamptz,                  -- gone from the yaml; the row stays for history
+  removed_at       timestamptz,                  -- unregistered; the row stays for history
   created_at       timestamptz not null default now()
 );
 create table app.device_checkins (               -- one row per /api/display call
@@ -227,7 +233,6 @@ create table app.query_widgets (
   kind              text not null,
   sql               text not null check (length(sql) <= 10000),
   static            jsonb not null default '{}', -- fixed payload parts, e.g. {"type": "bar"}
-  origin            text not null check (origin in ('config', 'agent')),
   refresh           interval not null default '15 minutes',
   depends_on        text[] not null default '{}', -- relations found by EXPLAIN at save time
   created_by        bigint references app.sources (id),
@@ -239,14 +244,22 @@ create table app.query_widgets (
   last_duration_ms  integer
 );
 
--- M5: agent-chosen widgets in slots that the yaml marks open (B20).
-create table app.placements (
-  screen     text not null,
-  slot       smallint not null,
-  key        text not null,
-  placed_by  bigint references app.sources (id),
-  placed_at  timestamptz not null default now(),
-  primary key (screen, slot)
+-- M2: the dashboard document, versioned (B23, B26, B27). Each row is a full snapshot (a few KB).
+create table app.dashboard_revisions (
+  id          bigint generated always as identity primary key,
+  parent_id   bigint references app.dashboard_revisions (id),
+  doc         jsonb not null,                    -- a DashboardDoc (§9.1), validated with zod
+  op          text not null,                     -- 'place_widget', 'publish', 'import', 'undo', …
+  summary     text not null,                     -- one line: "morning: slot 3 = metrics homelab.disk"
+  source_id   bigint not null references app.sources (id),
+  actor       text,
+  created_at  timestamptz not null default now()
+);
+create table app.dashboard_state (               -- exactly one row
+  id            boolean primary key default true check (id),
+  draft_id      bigint not null references app.dashboard_revisions (id),
+  published_id  bigint not null references app.dashboard_revisions (id),
+  published_at  timestamptz not null
 );
 ```
 
@@ -306,8 +319,9 @@ payload's canonical JSON (RFC 8785).
   | Milestone | Migration contents |
   |---|---|
   | M1 | Schemas, `sources` (with the reserved rows), `widget_data`, `widget_history`, the trigger, `metric_rollups`, and the views `data.widget_history`, `data.metric_points`, `data.metric_hourly` and `data.metric_daily` |
+  | M2 | `dashboard_revisions`, `dashboard_state` |
   | M3 | `devices`, `device_checkins`, `device_logs`, `renders`, `data.device_checkins` |
-  | M5 | `query_widgets`, `placements`, the `dashboard_reader` role (NOLOGIN) and its grants, `app.notify_table_changed()` |
+  | M5 | `query_widgets`, the `dashboard_reader` role (NOLOGIN) and its grants, `app.notify_table_changed()` |
 
   Numbers are taken at merge time; the scaffold's rule is to renumber on a clash.
 - **No secrets in migrations.** A migration creates `dashboard_reader` as NOLOGIN. At
@@ -322,12 +336,13 @@ payload's canonical JSON (RFC 8785).
 
 | Data | Kept for | How |
 |---|---|---|
-| `widget_history` (raw changes) | 30 days. Per key glob in the yaml, e.g. `homelab.*: 3d` for a chatty script, or `calendar.*: 365d` | The in-process job, under an advisory lock, deleting in batches of 10,000 by `written_at` |
+| `widget_history` (raw changes) | 30 days. Per key glob in settings, e.g. `homelab.*: 3d` for a chatty script, or `calendar.*: 365d` | The in-process job, under an advisory lock, deleting in batches of 10,000 by `written_at` |
 | `metric_rollups`, hourly | 180 days | Every hour, the job buckets the last hour's metric changes with `date_bin()` and carries values forward. Only `metrics` widgets roll up, because their values are numbers; text kinds have nothing to average. |
 | `metric_rollups`, daily | 5 years | Built from the hourly rows once a day |
 | `device_checkins` | 90 days | The same job |
 | `device_logs` | 30 days | The same job |
 | `renders` | The latest 10 per screen and profile, plus every image a device currently shows | The same job |
+| `dashboard_revisions` | The latest 500, plus the current draft and published ones | The same job |
 | `widget_data`, `query_widgets` | Until deleted | n/a |
 | `sources` | For good, revoked ones too: history refers to them | n/a |
 
@@ -372,12 +387,12 @@ type WidgetWrite = {
   kind: "text" | "list" | "agenda" | "digest" | "metrics" | "chart";
   version?: number;        // kind schema version; default: the latest (B6)
   payload: Payload;        // validated by that kind and version's schema
-  stale_after?: Duration;  // overrides the yaml value for this write
+  stale_after?: Duration;  // overrides the slot's value for this write
   as_of?: DateTime;        // an older as_of than the stored one → 409 out_of_order (B8)
   next_update_at?: DateTime; // when the writer plans its next push; panels wake just after (B25)
   actor?: string;          // ≤ 64 characters, self-reported: agent or routine name (B3)
 };
-type Duration = string;    // "90s" | "15m" | "2h" | "1d": /^\d+[smhd]$/, the same format as the yaml
+type Duration = string;    // "90s" | "15m" | "2h" | "1d": /^\d+[smhd]$/, the same format everywhere
 type DateTime = string;    // ISO 8601 with an offset: "2026-12-11T09:30:00-05:00" or "...Z"
 type IsoDate = string;     // "2026-12-11"
 type DateOrDateTime = IsoDate | DateTime;
@@ -390,8 +405,8 @@ These rules hold for every kind:
 - **Text is plain:** no HTML, no Markdown. Strings are NFC-normalized and trimmed. Control
   characters are rejected, except `\n` where a field allows it. Lengths count grapheme
   clusters (`Intl.Segmenter`), so "é" or an emoji counts as 1. Templates escape all output.
-- **Times** show in the yaml `timezone`. A date without a time means all day.
-- **Every payload may have a `title`** (at most `L.title`). The yaml `title` is the
+- **Times** show in the `timezone` setting. A date without a time means all day.
+- **Every payload may have a `title`** (at most `L.title`). The slot's `title` is the
   fallback.
 
 ### 2.2 Text limits (B7): placeholders
@@ -422,7 +437,7 @@ These rules hold for every kind:
 | `L.chart_points` | chart: points per series | TBD | TBD | TBD | TBD |
 | `L.chart_label` | chart: category or series label | TBD | TBD | TBD | TBD |
 
-The server knows which slots show each key (from the yaml), so warnings are specific. For
+The server knows which slots show each key (from the published dashboard), so warnings are specific. For
 example: "screen `morning`, slot 3 (quadrant) shows N of 7 items".
 
 ### 2.3 Payloads, version 1
@@ -449,7 +464,7 @@ type ListV1 = {
 type AgendaV1 = {
   title?: string;
   range?: { from: IsoDate; to: IsoDate };   // days covered; empty days render "No events"
-  events: {                       // 0..L.agenda_events; grouped by day in the yaml timezone
+  events: {                       // 0..L.agenda_events; grouped by day in the timezone setting
     title: string;                // ≤ L.event_title
     start: DateOrDateTime;        // a date alone = all-day
     end?: DateOrDateTime;
@@ -545,7 +560,7 @@ export default defineKind({
 | Versioning option | Verdict |
 |---|---|
 | **Integer per kind, upgraded on write (recommended)** | One stored shape; old writers keep working |
-| Version in the kind name (`chart@2`) | Keys would change kind on an upgrade; yaml would need edits |
+| Version in the kind name (`chart@2`) | Keys would change kind on an upgrade; every slot would need an edit |
 | Additive changes only, never break | Fine until the first real redesign, then there is no way out |
 
 ## 3. Ingest HTTP API
@@ -582,12 +597,26 @@ prefix keeps ours apart from them.
     stored and shown, but marked as self-reported. It helps when several agents share one
     token.
   - Reserved sources: `query` (saved query widgets) and `system` (maintenance).
+- **Scopes** decide what a token can do. A new token gets `widgets:read` and
+  `widgets:write`.
+
+  | Scope | Allows | Typical holder |
+  |---|---|---|
+  | `widgets:read` | `get_widget`, `list_widgets`, `list_widget_kinds` | Any agent |
+  | `widgets:write` | `update_widget`, `delete_widget` (data-write) | Data agents, scripts |
+  | `queries:write` | `preview_query`, `save_query_widget` (M5) | An analytics agent |
+  | `dashboard:read` | `list_layouts`, `list_screens`, `preview_screen`, `list_revisions` | Any agent |
+  | `dashboard:edit` | Draft edits, `undo`, `restore_revision`, `discard_draft` (dashboard-admin) | A "designer" agent |
+  | `dashboard:publish` | `publish_dashboard`, and `publish: true` on edits (dashboard-admin) | You, or an agent you trust |
+
+  If you want to approve every change, give agents `dashboard:edit` without `publish`
+  and publish with `cli dashboard publish` (later, the settings page).
 - **Token management** is a CLI, run with
   `docker compose exec app node dist/cli.js token <create|list|rotate|revoke> <name>`.
   - `create` and `rotate` print the token once.
-  - Options: `--scopes widgets:write,widgets:read,queries:write` and
+  - Options: `--scopes widgets:write,dashboard:edit` and
     `--key-prefix mail. --key-prefix calendar.`.
-  - Tokens never sit in `.env` or the yaml. So the yaml has no secrets, and revoking a
+  - Tokens never sit in `.env` or `dashboard.yaml`. So the file has no secrets, and revoking a
     token needs no restart.
 - **Key ownership (B11).** Any token may overwrite any key by default: you can see who
   wrote what, and the setup is simple. To fence off a writer, restrict its token with
@@ -609,7 +638,7 @@ prefix keeps ours apart from them.
 - **Optional `as_of`** protects against reordering. A late retry carrying older data gets
   409 `out_of_order`, and the newer data stays.
 - **Guards:**
-  - If the yaml binds the key to another kind: 422 `kind_mismatch`.
+  - If a published slot binds the key to another kind: 422 `kind_mismatch`.
   - If a saved query feeds the key: 409 `key_owned_by_query`.
   - A body over 64 KiB: 413. A body that isn't JSON: 415.
 - **There is no `PATCH` in v1.** Full replacement keeps retries and history trivial.
@@ -751,6 +780,94 @@ Tool descriptions double as guidance for the agent, for example: "Keep text shor
 limits are in list_widget_kinds. If you get too_long, shorten that field and call again."
 The OpenBot skill (M4) repeats this guidance with examples.
 
+### 4.4 Dashboard authoring (B20, B26, B27)
+
+Agents can build the dashboard, not just feed it.
+
+**Defined once, reachable two ways.** Each operation is defined once in
+`src/dashboard/operations.ts`: name, scope, zod input and output, handler.
+
+- The MCP tools and the HTTP routes are both generated from that table, and a test checks
+  that every operation is reachable both ways.
+- So a later settings page uses exactly the routes an agent's tools use, and
+  `/openapi.json` describes them (§3.1).
+- Every edit returns `{revision, summary, warnings[]}`.
+- Every edit accepts `base_revision`, which gives 409 if the draft has moved on.
+- Every edit accepts `publish: true`, which edits and publishes in one call (needs
+  `dashboard:publish`).
+
+| MCP tool | HTTP | Scope | Does |
+|---|---|---|---|
+| `list_layouts` | `GET /api/v1/layouts` | `dashboard:read` | Built-in layouts: slot count and each slot's size class (full, half wide, half tall, quadrant) |
+| `list_screens` | `GET /api/v1/screens?state=draft\|published` | `dashboard:read` | Screens, their slots, which devices show them, and whether the draft differs from what is live |
+| `create_screen` | `POST /api/v1/screens` | `dashboard:edit` | `{name, layout, title?}` adds an empty screen to the draft |
+| `update_screen` | `PATCH /api/v1/screens/{screen}` | `dashboard:edit` | Change `layout`, `title`, or all `slots` at once. A layout with fewer slots needs `drop_extra: true`. |
+| `delete_screen` | `DELETE /api/v1/screens/{screen}` | `dashboard:edit` | Gives 409 while a device in the draft still shows it |
+| `place_widget` | `PUT /api/v1/screens/{screen}/slots/{n}` | `dashboard:edit` | Puts a `Slot` (§9.1) in slot `n`. Warns if the key has no data yet; 422 if the data is another kind. |
+| `remove_widget` | `DELETE /api/v1/screens/{screen}/slots/{n}` | `dashboard:edit` | Empties the slot |
+| `assign_screen_to_device` | `PUT /api/v1/devices/{device}/assignment` | `dashboard:edit` | `{screen, palette?, refresh?, power?, lead?, quiet_hours?}` for a **registered** device |
+| `preview_screen` | `GET /api/v1/screens/{screen}/preview.png` | `dashboard:read` | The panel image (below) |
+| `publish_dashboard` | `POST /api/v1/dashboard/publish` | `dashboard:publish` | Draft to live. `expect_revision` gives 409 if the draft changed since you looked. Returns the diff. |
+| `discard_draft` | `POST /api/v1/dashboard/discard` | `dashboard:edit` | Resets the draft to what is live |
+| `list_revisions` | `GET /api/v1/dashboard/revisions` | `dashboard:read` | Id, op, summary, source, actor and time |
+| `undo` | `POST /api/v1/dashboard/undo` | `dashboard:edit` | Steps the draft back one revision |
+| `restore_revision` | `POST /api/v1/dashboard/revisions/{id}/restore` | `dashboard:edit` | Copies any old revision into the draft. Publish it to roll back the wall. |
+| (CLI and HTTP only) | `GET /api/v1/dashboard/export`, `POST /api/v1/dashboard/import` | `dashboard:read`, `dashboard:edit` | YAML out of the live dashboard, or into the draft (§9.3) |
+
+**`preview_screen`: the agent sees the wall.**
+
+- **Input:** `{screen, device?, draft = true, sample = false, dither = true}`.
+- **Output:** MCP `image` content (base64 `image/png`) holding **the exact bytes the panel
+  would get**: the same renderer, device profile and dithering, at most 90 KB. With it
+  comes `structuredContent`:
+  `{revision, profile, image_hash, overflow: [{slot, field, shown, total}], empty_slots}`.
+- **The loop** is place, preview, look, fix, publish. The agent catches clipped text, a
+  crowded quadrant or an empty slot before anyone sees it on the wall.
+  - `sample: true` fills slots with no data yet from the kind's example payload, so a new
+    layout can be judged.
+  - `dither: false` returns the undithered grayscale, which is easier for a vision model
+    to read.
+- **Cost:** each preview is a Chromium render. Previews are hash-cached and rate-limited
+  (§10), and `overflow` comes from the renderer (§8.1).
+
+**Draft and publish (B26).** All edits go to one shared draft. Previews render the draft.
+Only a publish changes what the page and the panels show.
+
+| Option | Verdict |
+|---|---|
+| **One draft, then publish (recommended)** | An agent's five tries don't flicker the live page or reach the wall, and you can look at a preview before it goes live. It is cheap, because revisions are snapshots anyway. |
+| Edits go live at once, with undo | Simpler, and the panel lags 15 minutes anyway. But the browser page is live, so every try shows. |
+| A draft per agent (branches) | Merging layouts is overkill for one household |
+
+A publish takes everything pending, including another agent's edits. That is why it
+returns the diff and accepts `expect_revision`.
+
+**Revisions and undo (B27).**
+
+- Every edit, publish, import and undo writes a row in `app.dashboard_revisions`: a full
+  snapshot of a few KB, with op, summary, source and actor.
+- `undo` steps the draft back. `restore_revision` and then `publish_dashboard` roll back
+  the wall.
+- The latest 500 revisions are kept.
+
+**Limits (B27).** These are settings; the defaults are below. Going over one gives 422
+`limit_reached`, naming the limit.
+
+| Limit | Default |
+|---|---|
+| Screens | 20 |
+| Slots per screen | The layout's slot count, 8 at most |
+| Distinct keys placed | 100 |
+| Query widgets per source | 20 |
+| Dashboard edits per source | 60 a minute |
+| `preview_screen` calls per source | 10 a minute |
+
+Some things stay out of agents' reach:
+
+- **Registering a device** (its MAC): CLI or import only (B22).
+- **Settings** (§9.2): `query.schemas` is the read boundary of §7.
+- **Deleting a screen a device shows:** 409 until the device is reassigned.
+
 ## 5. Change propagation and realtime
 
 ### 5.1 The notification (B13)
@@ -809,7 +926,7 @@ we already have:
   render scheduler recomputes the input hash (§8.1) and compares it with the newest
   `app.renders` row for that screen.
   - This is the "changed since the last render" check (`changed_at` against a
-    last-rendered marker), done precisely: the hash also covers config edits and
+    last-rendered marker), done precisely: the hash also covers layout changes and
     staleness flips.
   - Only screens whose hash differs are rendered again. Computing a hash takes
     milliseconds; Chromium runs only for real changes.
@@ -838,7 +955,7 @@ writes that create them, and scales well past anything a homelab produces.
 type ChangeEvent =
   | { type: "widget"; op: "put" | "delete"; key: string; rev: number }   // real changes only
   | { type: "table"; table: string }
-  | { type: "config"; hash: string };
+  | { type: "dashboard"; revision: number };   // a publish
 interface ChangeBus {
   subscribe(filter: (e: ChangeEvent) => boolean, handler: (e: ChangeEvent) => void): () => void;
 }
@@ -846,8 +963,8 @@ interface ChangeBus {
 
 | Subscriber | Reacts to | Does |
 |---|---|---|
-| SSE hub | `widget` for keys shown on a screen that has open tabs; `config` | Renders the slot fragment **once**, then writes it to every tab on that screen. At most one fragment per slot per second: a fast script's writes fold into the latest. |
-| Render scheduler (M3) | `widget` and `config` events, but only for screens some device shows | Marks the screen dirty. It renders after 2 s without further writes, and at most once per 30 s per screen; later writes fold into the next render. So a routine that updates four widgets in a few seconds causes one render per affected screen, not four. Renders only if the input hash is new. |
+| SSE hub | `widget` for keys shown on a screen that has open tabs; `dashboard` | Renders the slot fragment **once**, then writes it to every tab on that screen. At most one fragment per slot per second: a fast script's writes fold into the latest. |
+| Render scheduler (M3) | `widget` and `dashboard` events, but only for screens some device shows | Marks the screen dirty. It renders after 2 s without further writes, and at most once per 30 s per screen; later writes fold into the next render. So a routine that updates four widgets in a few seconds causes one render per affected screen, not four. Renders only if the input hash is new. |
 | Query runner (M5) | `table`, and `widget` (history views count as `app.widget_history`) | Waits 5 s per query widget and runs it at most every 10 s |
 | Devices | nothing | Panels poll; there is nothing to push to them |
 
@@ -890,7 +1007,7 @@ data: {}
 - Every connect gets a full `snapshot`: a screen has 8 slots at most, so there is no
   replay buffer and no `Last-Event-ID` bookkeeping.
 - `seen` carries heartbeat times, at most once a minute (§5.3).
-- `reload` follows a config change.
+- `reload` follows a publish.
 - A `: ping` comment every 25 s keeps proxies from closing an idle stream.
 - "Updated 5m ago" labels are computed in the browser from a `data-written-at`
   attribute, which `seen` updates. Time passing needs no events.
@@ -928,9 +1045,9 @@ push to it.
 - **An unchanged `filename` means no download and no redraw** (§8.2). That is what makes
   short intervals cheap.
 - **Ingest frequency and panel refresh are independent settings.**
-  - A writer pushes on its own schedule. The yaml's `stale_after` should follow that
+  - A writer pushes on its own schedule. The slot's `stale_after` should follow that
     schedule.
-  - The device's `refresh` in the yaml sets how often the panel looks.
+  - The device's `refresh` setting sets how often the panel looks.
   - Writing every 10 s for a panel that wakes every 15 minutes is harmless: the writes
     coalesce, and the panel shows the latest at its next wake. It just can't be fresher
     than its refresh interval.
@@ -1000,7 +1117,7 @@ alter role dashboard_reader set work_mem = '16MB';
 -- Startup (secret from the environment):  alter role dashboard_reader login password $QUERY_DB_PASSWORD
 ```
 
-- **Allowed schemas.** The yaml's `query.schemas` lists them (default `[data]`). The app
+- **Allowed schemas.** The `query.schemas` setting lists them (default `[data]`). The app
   grants `usage` and `select` on each one.
 - **Never allowed:** `app`. The views in `data` expose what is safe, and they run with the
   owner's rights.
@@ -1067,17 +1184,10 @@ Fixed parts such as `title`, chart `type` and `y.unit` come from `static`.
 - **Throttling.** Each widget waits 5 s after a change and runs at most every 10 s. The
   result hash in step 6 keeps unchanged results from causing renders.
 
-### 7.5 Placing an agent's widget (B20)
+### 7.5 Placing a query widget
 
-`save_query_widget` may pass `place: {screen, slot}`. That only works for a slot the yaml
-declares `open: true`. The placement is stored in `app.placements`. A slot that isn't
-open, or is already taken, gets 409 unless the call sets `replace: true`.
-
-| Option | Verdict |
-|---|---|
-| **Agents fill only `open` slots, stored in the DB (recommended)** | The yaml stays in charge, and agents can still finish the "plain words to widget" flow on their own |
-| Agents never place; the user adds the key to the yaml | Safe, but the flow stops halfway |
-| The server rewrites `dashboard.yaml` | Loses comments and formatting; two writers on one file |
+`save_query_widget` with `place: {screen, slot}` saves the query, then calls
+`place_widget` on the draft (§4.4). The same scopes, limits and draft rules apply.
 
 ## 8. Contracts for later milestones
 
@@ -1086,24 +1196,26 @@ open, or is already taken, gets 409 unless the call sets `replace: true`.
 ```ts
 type Palette = "bw" | "gray4" | "bwr" | "bwy";
 interface DeviceProfile {
-  width: number; height: number;          // from the device's Width/Height headers, else the yaml
+  width: number; height: number;          // from the device's Width/Height headers, else its settings
   palette: Palette;
   format: "png" | "bmp";                  // bmp: 1-bit only, for old firmware
   maxBytes: number;                       // TRMNL OG: 90,000
 }
-interface RenderInput { screen: string; profile: DeviceProfile; }
+interface RenderInput { screen: string; profile: DeviceProfile; revision?: number; sample?: boolean; }
+// revision: a dashboard revision to render (the draft, for previews); default: the published one
 interface RenderResult {
   inputHash: string;                      // sha256, hex
   imageHash: string;                      // sha256 of the bytes, hex
   contentType: "image/png" | "image/bmp";
   bytes: Uint8Array;
+  overflow: { slot: number; field: string; shown: number; total: number }[];  // clipped text or items
 }
 interface Renderer { render(input: RenderInput): Promise<RenderResult>; }
 ```
 
 - **Determinism.** The same `inputHash` always gives the same bytes. A test asserts it.
 - **What the input hash covers:**
-  - the renderer version and the screen's config, including layout, widgets and palette;
+  - the renderer version and the screen's definition in that revision: layout, slots, palette;
   - for each slot, the key, `revision` and stale state;
   - the "as of HH:MM" stamp (§8.3); panel text has no relative times, so nothing else
     depends on the clock;
@@ -1137,7 +1249,7 @@ that file.
 
 | Device call | Request headers | Our response |
 |---|---|---|
-| `GET /api/setup` (once, after Wi-Fi setup) | `ID` (MAC), `FW-Version`, `Model` (`og`) [BYOS] | `{"status": 200, "api_key", "friendly_id", "image_url", "message"}` [BYOS]. A MAC that isn't in the yaml gets `{"status": 404}`, which the firmware shows as "not registered" [FW]. |
+| `GET /api/setup` (once, after Wi-Fi setup) | `ID` (MAC), `FW-Version`, `Model` (`og`) [BYOS] | `{"status": 200, "api_key", "friendly_id", "image_url", "message"}` [BYOS]. A MAC that isn't registered gets `{"status": 404}`, which the firmware shows as "not registered" [FW]. |
 | `GET /api/display` (every wake) | `ID`, `Access-Token` (the `api_key`), `FW-Version` [BYOS]; also `Battery-Voltage`, `RSSI`, `Width`, `Height`, `Refresh-Rate` ("and more") [BYOS] | The fields below; telemetry goes to `devices` and `device_checkins` |
 | `POST /api/log` | `ID`, `Access-Token`; body `{"logs": [{"message": "…"}]}` [BYOS] | Stored in `device_logs`. M3 confirms the reply the firmware expects; plan on 204. |
 | `GET <image_url>` | none documented | The bytes from `app.renders` |
@@ -1149,7 +1261,7 @@ that file.
 | `status` | number | `0` = show `image_url`. `202` = "not registered yet", and the device polls again in a few seconds. |
 | `image_url` | string | `<base>/api/images/<32 hex of image sha256>.png`: an unguessable capability URL, since the image fetch carries no documented auth header. Never logged in full. |
 | `filename` | string | `<16 hex of image sha256>-<10-digit unix time of that image's first render>`, 27 characters. See the notes below. |
-| `refresh_rate` | **number**, seconds | The device's `refresh` from the yaml, **default 900** (15 minutes); quiet hours in M6. It must be a JSON number: "a string such as `"900"` is read as 0" [BYOS]. |
+| `refresh_rate` | **number**, seconds | Chosen by the wake planner (§8.3) from the device's `refresh`, **default 900** (15 minutes). It must be a JSON number: "a string such as `"900"` is read as 0" [BYOS]. |
 | `reset_firmware` | bool | Always `false`. `true` erases the panel's Wi-Fi credentials and key [BYOS]. |
 | `update_firmware`, `firmware_url` | bool, string | `false`, `null`. We don't host firmware. |
 | `special_function` | string | `"none"` |
@@ -1208,7 +1320,8 @@ Other rules:
   panel. But the firmware fast-polls after a 202 or 500 (§8.3). So when the `ID` matches
   a known device, we answer `status: 0` with a "re-pair this panel" image and a long
   `refresh_rate` instead. M3 checks this with the curl simulator.
-- **Setup (B22).** Only MACs listed under `devices:` in the yaml get a key. Each
+- **Setup (B22).** Only registered MACs get a key. You register a device with
+  `cli device add <name> <mac>` or a yaml import; no agent tool can. Each
   `/api/setup` call issues a new key and invalidates the old one. Unknown MACs are logged
   by `friendly_id` with a hint to add them.
   - The alternative is a pairing window: setup is accepted only for N minutes after
@@ -1280,109 +1393,140 @@ the panel never wakes into a render.
 - **There is no "wake at a time" option.** We send `target − now`. The deep-sleep timer
   isn't precise, so long sleeps (quiet hours) aim a few minutes early.
 
-## 9. Config
+## 9. Config and dashboard state (B23)
 
-### 9.1 `dashboard.yaml` schema
+### 9.1 The dashboard document
 
-It is validated with zod and shown here as TS types. The repo ships
-`dashboard.example.yaml`; the real `dashboard.yaml` is gitignored.
+The dashboard is one JSON document per revision in `app.dashboard_revisions`. It is
+validated with zod on every edit, and the draft and the published revision are pointers
+to it.
 
 ```ts
-type DashboardConfig = {
+type DashboardDoc = {
   version: 1;
-  timezone: string;                          // IANA name; default "UTC"
-  defaults?: { stale_after?: Duration; refresh?: Duration };   // refresh: device default, "15m"
-  palettes?: Record<string, {                // extends the built-ins: bw, gray4, bwr, bwy
+  palettes?: Record<string, {                 // extends the built-ins: bw, gray4, bwr, bwy
     base: "bw" | "gray4" | "bwr" | "bwy";
     roles?: Partial<Record<"ink" | "paper" | "accent" | "alert",
       { color: "black" | "white" | "gray1" | "gray2" | "red" | "yellow";
         pattern?: "solid" | "dots" | "hatch" | "checker"; weight?: "normal" | "bold" }>>;
   }>;
-  widgets: Record<string, {                  // widget id → definition
-    kind: Kind;
-    key?: string;                            // push binding (or a key fed by an agent-saved query)
-    query?: { sql: string; refresh?: Duration; static?: object };  // a query binding owned by the yaml
-    title?: string;
-    stale_after?: Duration;
-    options?: Record<string, unknown>;       // kind-specific display options, e.g. hide_done
-  }>;                                        // exactly one of key | query
-  screens: Record<string, {
+  screens: Record<string, {                   // name: /^[a-z0-9][a-z0-9_-]{0,31}$/
     layout: "full" | "halves_horizontal" | "halves_vertical" | "quadrants";  // more from the e-ink design
     title?: string;
-    slots: ({ widget: string } | { open: true })[];   // in reading order
+    slots: (Slot | null)[];                   // reading order; length = the layout's slot count
   }>;
-  devices?: Record<string, {
-    mac: string;
-    model?: "og" | "x";                      // default "og"
-    palette?: string;                        // default "bw"
-    format?: "png" | "bmp";                  // default "png"
-    screen: string;                          // M6: or playlist
-    refresh?: Duration;                      // default defaults.refresh (15m) → refresh_rate 900
+  devices: Record<string, {                   // registered devices only, by name
+    screen: string;                           // M6: or a playlist
+    palette?: string;                         // default "bw"
+    format?: "png" | "bmp";                   // default "png"
+    refresh?: Duration;                       // default 15m → refresh_rate 900
+    power?: "battery" | "usb";                // default battery: floor 300 s; usb: floor 60 s
+    lead?: Duration;                          // default 5m: wake this long before an event
     quiet_hours?: { from: string; to: string };  // M6: the panel sleeps until `to` (B25)
-    power?: "battery" | "usb";              // default battery: floor 300 s; usb: floor 60 s
-    lead?: Duration;                         // default 5m: wake this long before an event
   }>;
-  query?: { schemas?: string[]; max_rows?: number; statement_timeout?: Duration; samples?: boolean };
-  retention?: { history?: Duration; rules?: { keys: string; keep: Duration }[] };
+};
+type Slot = {
+  kind: Kind;
+  key: string;                                // pushed data, or a saved query widget's key
+  title?: string;
+  stale_after?: Duration;
+  options?: Record<string, unknown>;          // kind-specific display options, e.g. hide_done
 };
 ```
 
-```yaml
-# dashboard.example.yaml (synthetic)
-version: 1
-timezone: UTC
-widgets:
-  agenda:    { kind: agenda,  key: calendar.today, title: Today, stale_after: 2h }
-  reminders: { kind: list,    key: reminders.today, stale_after: 6h }
-  inbox:     { kind: digest,  key: mail.digest, stale_after: 90m }
-  disk:
-    kind: metrics
-    query:
-      sql: >-
-        select host as label, used_pct as value, '%' as unit, 'down' as good,
-               80 as warn_at, 90 as alert_at
-        from data.homelab_disk order by host
-      static: { title: Disks }
-    stale_after: 30m
-screens:
-  morning:
-    layout: quadrants
-    slots: [{ widget: agenda }, { widget: reminders }, { widget: inbox }, { open: true }]
-devices:
-  kitchen:
-    mac: "00:00:5E:00:53:01"     # RFC 7042 documentation range
-    screen: morning
-    refresh: 15m
+Query widgets keep their own table (`app.query_widgets`, §7). A slot binds them by key,
+like any other data.
+
+### 9.2 Settings (operator only)
+
+Settings come from env vars, or from the `settings:` section of `dashboard.yaml`. They are
+reloaded when the file changes. No token can change them: they decide what the read-only
+role sees and how much is stored.
+
+```ts
+type Settings = {
+  timezone?: string;                          // IANA; default "UTC"
+  query?: { schemas?: string[]; max_rows?: number; statement_timeout?: Duration; samples?: boolean };
+  retention?: { history?: Duration; rules?: { keys: string; keep: Duration }[] };
+  limits?: { screens?: number; keys?: number; query_widgets_per_source?: number;
+             edits_per_minute?: number; previews_per_minute?: number };
+  dashboard_source?: "db" | "file";           // default "db" (§9.3)
+};
 ```
 
-### 9.2 Config and DB (B23)
+### 9.3 `dashboard.yaml`: optional seed, import and export
 
-| Thing | Owner | Lives in |
+The file has up to three sections:
+
+- `settings` (§9.2);
+- `dashboard`, a DashboardDoc in YAML, whose devices may carry a `mac` so an import
+  registers them;
+- `queries`, query widgets by key.
+
+The repo ships `dashboard.example.yaml`. The real file is gitignored, and nothing needs it.
+
+**When both the file and the DB have a dashboard:**
+
+| Option | Verdict |
+|---|---|
+| **Seed once, then the DB wins; import and export on demand (recommended)** | See below |
+| File-managed (`dashboard_source: file`) | For config in git: the file is applied on every change, as a publish revision, and the authoring tools answer 409 `managed_by_file`. Agents still push data. |
+| Merge the file and the DB | Two writers to one layout, and conflicts nobody sees. No. |
+
+How the recommended option works:
+
+- **Seeding.** On first start with an empty DB, the file's `dashboard` becomes revision 1
+  and is published.
+- **After that, the file is not applied by itself.** If it differs from the published
+  dashboard, the app logs a warning and the page shows a notice.
+- **Import and export are explicit.** `cli dashboard import` loads the file into the
+  draft as a revision, so it can be undone; then you publish. `cli dashboard export`
+  writes out the live dashboard. YAML comments are not kept.
+
+```yaml
+# dashboard.example.yaml (synthetic)
+settings:
+  timezone: UTC
+dashboard:
+  version: 1
+  screens:
+    morning:
+      layout: quadrants
+      slots:
+        - { kind: agenda,  key: calendar.today,  title: Today, stale_after: 2h }
+        - { kind: list,    key: reminders.today, stale_after: 6h }
+        - { kind: digest,  key: mail.digest,     stale_after: 90m }
+        - { kind: metrics, key: homelab.disk,    stale_after: 30m }
+  devices:
+    kitchen:
+      mac: "00:00:5E:00:53:01"     # RFC 7042 documentation range; an import registers it
+      screen: morning
+queries:
+  homelab.disk:
+    kind: metrics
+    sql: >-
+      select host as label, used_pct as value, '%' as unit, 'down' as good,
+             80 as warn_at, 90 as alert_at
+      from data.homelab_disk order by host
+    static: { title: Disks }
+```
+
+### 9.4 What lives where
+
+| Thing | Who changes it | Where |
 |---|---|---|
-| Screens, layouts, slots, widget definitions (kind, binding, title, `stale_after`), palettes | The user | yaml |
+| Screens, layouts, slots, palettes, device assignment | Agents (`dashboard:edit`, `dashboard:publish`); you, through the CLI or an import | DB: `dashboard_revisions` (draft and published) |
 | Widget data and its history | Writers | DB |
-| Tokens and sources | The CLI | DB (hashed) |
-| Device assignment, palette, refresh, quiet hours | The user | yaml |
-| Device identity, `api_key`, telemetry, logs | The server | DB, synced to the yaml by `name` and `mac` |
-| Query widgets | The user (`origin: config`) or agents (`origin: agent`) | yaml, synced into the DB; or the DB only |
-| Agent placements | Agents | DB overlay, only on `open` slots |
+| Query widgets | Agents (`queries:write`); an import | DB: `query_widgets` |
+| Tokens and their scopes | You, with the CLI | DB (hashed) |
+| Device registration (MAC), `api_key`, telemetry, logs | You (CLI or import); the server | DB: `devices` |
+| Timezone, query schemas, retention, limits | You | Env, or `settings:` in the file |
 | Rendered images | The server | DB cache |
 
-How the two relate:
-
-- **The yaml is desired state, and the DB never overrides it.**
-- **Keys can exist on one side only.** A key in the yaml without data renders the empty
-  "waiting for data" state. Data under a key no screen uses is kept, and `list_widgets`
-  reports it as unbound.
-- **Syncing on load.** Devices are upserted by `mac` and marked removed when they leave
-  the yaml. Yaml query widgets are upserted with `origin = 'config'` and deleted when they
-  leave the yaml. Agent-saved widgets are never touched by the sync.
-- **Hot reload.** The app watches the file. A change is validated, then swapped in
-  atomically and announced as a `config` event: tabs reload, and device screens get new
-  input hashes. An invalid file keeps the old config, logs every problem with its path,
-  and shows a banner on the page.
-- **When a settings page arrives (Later),** the layout moves into the DB and the yaml
-  becomes import and export. That is out of scope now.
+- **A slot can bind a key that has no data yet.** It renders "waiting for data".
+- **Data no slot shows is kept**, and `list_widgets` reports it as unbound.
+- **A publish emits a `dashboard` event.** Tabs reload, and device screens get new input
+  hashes.
 
 ## 10. Security
 
@@ -1413,6 +1557,11 @@ The design answers these as follows:
   - `ALLOWED_HOSTS` blocks DNS-rebinding requests from browsers.
   - The ingest API uses bearer tokens and no cookies, so it isn't open to CSRF.
 - **MCP.** The `Origin` check and per-source tokens (§4).
+- **Dashboard authoring (§4.4).**
+  - Scopes keep data writing apart from dashboard editing and publishing.
+  - Edits land in a draft, and every change is a revision you can undo.
+  - Caps limit screens, keys, edits and previews.
+  - No agent can register a device or change settings.
 
 **Rate limits.** These live in an in-memory token bucket (there is one process). Every
 number is configurable.
@@ -1422,6 +1571,8 @@ number is configurable.
 | Writes per source (HTTP and MCP) | 120 a minute, bursts of 30 | 429 and `Retry-After` |
 | Failed auth per client IP | 10 a minute | 429. Mostly to keep logs quiet: 190-bit tokens can't be guessed. |
 | `preview_query` and `save_query_widget` per source | 10 a minute | 429 |
+| Dashboard edits per source | 60 a minute | 429 |
+| `preview_screen` per source | 10 a minute (each one may start Chromium) | 429 |
 | `/api/display` per device | 1 every 10 s | Serve the last response |
 | SSE connections | 50 in total | 503 |
 | Request body | 64 KiB | 413 |
@@ -1456,8 +1607,8 @@ private.
 5. **Other databases.** Should query widgets read other databases on the same Postgres
    server, such as a self-hosted Umami? That needs `postgres_fdw` or a per-source
    connection, and is not in this design yet.
-6. **Agent placement (B20).** Do you want agents to fill `open` slots on their own, or
-   always place widgets yourself?
+6. **Publishing (B26).** Should agents get `dashboard:publish`, or do you want to approve
+   each publish yourself (`cli dashboard publish` now, the settings page later)?
 7. **Device setup (B22).** Open setup for listed MACs, or a pairing window you start from
    the CLI?
 8. **Text limits (§2.2).** These are waiting on the mockups. Also, should emoji be
