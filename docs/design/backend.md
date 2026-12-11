@@ -938,7 +938,7 @@ push to it.
 |---|---|---|---|
 | Writes | A few dozen to a few hundred an hour (30 widgets every 5 min = 360 an hour, 0.1 a second); bursts of a few a second | A change costs one upsert, a history insert and a notify: a few ms. A no-op costs one in-place update of `written_at`. | Thousands a second; 10 a second would still be trivial |
 | Browser tabs on SSE | 1 to 20 | An open response, a few KB of memory; one fragment render per change, shared by every tab on the screen | Thousands per Node process |
-| Panels | 1 to 5, each polling every 5 to 15 minutes | Send cached PNG bytes (at most 90 KB) | Effectively unlimited |
+| Panels | 1 to 5, each polling every 15 to 30 minutes (1 to 5 minutes at the fastest) | Send cached PNG bytes (at most 90 KB) | Effectively unlimited |
 | Renders (M3) | At most one per screen per 30 s, and only when the input hash is new | Headless Chromium: hundreds of ms of CPU, a few hundred MB of RAM | **The only real bottleneck.** It is bounded by coalescing, the hash cache, and rendering only screens a device shows: at most 2 renders a minute per screen, whatever the write rate. |
 | Query re-runs (M5) | A few a minute | At most 3 s each (statement timeout), with a row cap | A reader pool of 2 caps the concurrency |
 | Postgres connections | The app pool (10), LISTEN (1), the reader pool (2) | n/a | The default `max_connections` is 100 |
@@ -1146,7 +1146,7 @@ that file.
 | `status` | number | `0` = show `image_url`. `202` = "not registered yet", and the device polls again in a few seconds. |
 | `image_url` | string | `<base>/api/images/<32 hex of image sha256>.png`: an unguessable capability URL, since the image fetch carries no documented auth header. Never logged in full. |
 | `filename` | string | `<16 hex of image sha256>-<10-digit unix time of that image's first render>`, 27 characters. See the notes below. |
-| `refresh_rate` | **number**, seconds | From the yaml (quiet hours in M6). It must be a JSON number: "a string such as `"900"` is read as 0" [BYOS]. |
+| `refresh_rate` | **number**, seconds | The device's `refresh` from the yaml, **default 900** (15 minutes); quiet hours in M6. It must be a JSON number: "a string such as `"900"` is read as 0" [BYOS]. |
 | `reset_firmware` | bool | Always `false`. `true` erases the panel's Wi-Fi credentials and key [BYOS]. |
 | `update_firmware`, `firmware_url` | bool, string | `false`, `null`. We don't host firmware. |
 | `special_function` | string | `"none"` |
@@ -1190,6 +1190,13 @@ Other rules:
     [BYOS].
   - `image_url` must be absolute and reachable from the panel. The base comes from
     `PUBLIC_BASE_URL`, falling back to the request's `Host`.
+- **Refresh interval.** The default is 900 s (15 minutes); 15 to 30 minutes is typical.
+  - On battery, TRMNL gives "4–5 months on a charge at the default 15-minute refresh"
+    ([TRMNL OG](https://trmnl.com/og)).
+  - On USB power, 60 to 300 s is fine. That is our guidance, not a TRMNL figure: TRMNL's
+    hosted service offers "anywhere from 5 minutes to 24 hours"
+    ([how it works](https://docs.trmnl.com/go/how-it-works)), but a BYOS server sets
+    `refresh_rate` itself.
 - **Device auth.** `Access-Token` is looked up by SHA-256, and `ID` must match that
   device's MAC.
 - **Unknown or invalid token.** The hosted API answers
@@ -1215,7 +1222,7 @@ It is validated with zod and shown here as TS types. The repo ships
 type DashboardConfig = {
   version: 1;
   timezone: string;                          // IANA name; default "UTC"
-  defaults?: { stale_after?: Duration; refresh?: Duration };
+  defaults?: { stale_after?: Duration; refresh?: Duration };   // refresh: device default, "15m"
   palettes?: Record<string, {                // extends the built-ins: bw, gray4, bwr, bwy
     base: "bw" | "gray4" | "bwr" | "bwy";
     roles?: Partial<Record<"ink" | "paper" | "accent" | "alert",
@@ -1241,7 +1248,7 @@ type DashboardConfig = {
     palette?: string;                        // default "bw"
     format?: "png" | "bmp";                  // default "png"
     screen: string;                          // M6: or playlist
-    refresh: Duration;                       // becomes refresh_rate in seconds
+    refresh?: Duration;                      // default defaults.refresh (15m) → refresh_rate 900
     quiet_hours?: { from: string; to: string; refresh: Duration };  // M6
   }>;
   query?: { schemas?: string[]; max_rows?: number; statement_timeout?: Duration; samples?: boolean };
