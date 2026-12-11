@@ -2,9 +2,9 @@
 
 > **Status:** proposal for review (task D1). No feature code depends on it yet.
 >
-> **How to review:** every real choice has an ID, **B1** to **B24**. Reply "B7: yes" or
-> "B7: option B", or comment on the line. Numbers marked **TBD (mockups)** come from the
-> e-ink mockups being drawn in Paper. They get filled in when those mockups are approved.
+> **How to review:** every real choice has an ID, **B1** to **B27**. Reply "B7: yes" or
+> "B7: option B", or comment on the line. The text limits come from the e-ink design
+> (`docs/design/eink.md`, PR #3).
 
 This document covers M1 (data and ingest), M4 (MCP) and M5 (query widgets) in detail. For
 M2 (page events) and M3 (renderer and TRMNL BYOS) it fixes only the contracts. It builds on
@@ -21,7 +21,7 @@ migrations.
 | B4 | History | Changes only. A write whose payload hash matches the stored one only moves `written_at`: no history row, no notify. | Every write; content-addressed payloads |
 | B5 | Retention | Raw history for 30 days. Metric values also roll up to hourly buckets (kept 180 days) and daily buckets (kept 5 years). Per-key overrides in settings; an in-process job. | Keep every raw row; partitions; pg_cron |
 | B6 | Kind versions | An integer version per kind. Writes default to the latest; older versions are upgraded on write. | Version in the kind name (`chart@2`); additive changes only |
-| B7 | Text limits | The hard limit is the largest slot's (422). Smaller slots give warnings, and templates clamp. | Truncate on the server |
+| B7 | Text limits | Soft limits per slot size, from the e-ink design. A write is accepted and stored as written, warned about per slot, and cut at a word at render. Only hard caps (500 characters, 100 items) give a 422. | A 422 at the largest slot's limit; truncate on write |
 | B8 | Write semantics | `PUT` replaces the whole payload and is naturally idempotent. Optional `If-Match`, and `as_of` for ordering. | `PATCH` merge; `Idempotency-Key` header |
 | B9 | Errors | RFC 9457 `application/problem+json`, with `errors[]` carrying JSON Pointer paths | Ad-hoc `{error}` |
 | B10 | Tokens | Made with a CLI, shown once, stored as SHA-256, revocable. Scopes keep writing data apart from editing and publishing the dashboard. | Tokens in `.env`; one all-powerful token |
@@ -79,6 +79,16 @@ flowchart LR
 ### HTTP layer (Fastify)
 
 Versions were checked on npm on 2026-12-10.
+
+- **Repo layout: npm workspaces.**
+
+  | Workspace | What it is |
+  |---|---|
+  | `apps/server` | This document: the Fastify app, in the fastify-cli layout. `src/plugins` holds the shared decorators (sql, bus, services), `src/routes` the autoloaded route plugins (one folder per area), `src/lib` the services. |
+  | `apps/renderer` (later) | The headless Chrome sidecar (§8.1) |
+  | `apps/web` (later) | The settings UI. It uses the same HTTP routes as the MCP tools (§4.4). |
+  | `packages/widgets` (later) | Kind schemas, templates and fixtures, shared by the server and the renderer (§2) |
+  | `integrations/openbot` (later) | The OpenBot skill and routine recipes (M4) |
 
 - **[Fastify](https://github.com/fastify/fastify) 5** (5.12.8).
   - Each area is an **encapsulated plugin** under its own prefix: widgets API, dashboard
@@ -353,7 +363,7 @@ payload's canonical JSON (RFC 8785).
 
 ### 1.4 Migrations
 
-- Plain SQL files, as in the scaffold (`NNNN_name.sql`, checksummed, all pending files in
+- Plain SQL files in `apps/server/migrations/`, as in the scaffold (`NNNN_name.sql`, checksummed, all pending files in
   one transaction). Planned files:
 
   | Milestone | Migration contents |
@@ -409,7 +419,7 @@ the per-glob raw retention is for.
 
 ## 2. Widget kinds
 
-Each kind is one folder, `src/widgets/<kind>/`, holding:
+Each kind is one folder, `packages/widgets/src/<kind>/`, shared by the server and the renderer. It holds:
 
 - `schema.ts`: zod schemas per version, plus upgrade functions.
 - `rows.ts`: query rows to payload (M5).
@@ -449,36 +459,84 @@ These rules hold for every kind:
 - **Every payload may have a `title`** (at most `L.title`). The slot's `title` is the
   fallback.
 
-### 2.2 Text limits (B7): placeholders
+### 2.2 Text limits (B7)
 
-> **TBD (mockups).** Every number in this table comes from the e-ink mockups in Paper.
-> The **full** column is the hard limit: a write over it gets a 422. The other columns are
-> soft: the write is accepted with a warning that names the slot, and the template clamps
-> the text with an ellipsis or shows fewer items.
+The numbers come from the e-ink design: [eink.md §4](eink.md#4-text-limits), in PR #3.
+Each is the count that always fits a field at that slot size, measured with a 10% margin.
+The slots are full (800x480), half-h (800x240), half-v (400x480) and quadrant (400x240).
 
-| Limit | Meaning | full | half (wide) | half (tall) | quadrant |
+**Enforcement: soft limits per slot, hard caps only for bugs.** This combines my first
+draft (a 422 at the largest slot's limit) with the e-ink doc's soft limits.
+
+- **Hard caps reject with 422:**
+  - any string over 500 characters;
+  - any list over 100 items;
+  - the usual type, format and unknown-field errors.
+
+  These catch bugs, not long prose.
+- **Everything in the table below is soft.**
+  - The write is accepted and **stored as written**.
+  - For each slot that shows the key, `warnings[]` names every field over that slot's
+    limit. Example:
+    `{"path": "/payload/items/0/text", "code": "clipped", "slot": "morning/1 (quadrant)", "limit": 25, "actual": 31}`.
+  - The renderer cuts at the last whole word that fits the measured width and adds `…`.
+    Extra items become a `+N more` row.
+- **Cut at render, not at write.** The e-ink doc truncates in the schema. Keeping the
+  original instead leaves history whole, and lets one key sit in slots of different sizes.
+- **Why not a 422 at the largest slot:**
+  - a script would lose its whole write over a few characters, and the widget would go
+    stale;
+  - "the largest slot" isn't a single number: a text headline fits 43 characters at
+    full but 44 at half-v;
+  - agents still get the signal, because MCP results carry the same warnings and
+    `preview_screen` shows the cut.
+
+| Limit | Field | full | half-h | half-v | quadrant |
 |---|---|---|---|---|---|
-| `L.title` | widget title, characters | TBD | TBD | TBD | TBD |
-| `L.headline` | text: headline | TBD | TBD | TBD | TBD |
-| `L.body` | text: body, characters (lines TBD) | TBD | TBD | TBD | TBD |
-| `L.list_items` | list: items | TBD | TBD | TBD | TBD |
-| `L.list_item` | list: one item's text | TBD | TBD | TBD | TBD |
-| `L.agenda_events` | agenda: events in total | TBD | TBD | TBD | TBD |
-| `L.event_title` | agenda: event title | TBD | TBD | TBD | TBD |
-| `L.event_location` | agenda: event location | TBD | TBD | TBD | TBD |
-| `L.digest_items` | digest: items | TBD | TBD | TBD | TBD |
-| `L.digest_summary` | digest: summary line | TBD | TBD | TBD | TBD |
-| `L.digest_source` | digest: source label | TBD | TBD | TBD | TBD |
-| `L.digest_text` | digest: one-liner | TBD | TBD | TBD | TBD |
-| `L.metrics` | metrics: tiles | TBD | TBD | TBD | TBD |
-| `L.metric_label` | metrics: label, delta label | TBD | TBD | TBD | TBD |
-| `L.metric_unit` | metrics: unit | TBD | TBD | TBD | TBD |
-| `L.chart_series` | chart: series | TBD | TBD | TBD | TBD |
-| `L.chart_points` | chart: points per series | TBD | TBD | TBD | TBD |
-| `L.chart_label` | chart: category or series label | TBD | TBD | TBD | TBD |
+| `L.title` | header title (caps) | 40 | 40 | 16 | 16 |
+| `L.source` | header source name | 12 | 12 | 12 | 12 |
+| `L.headline` | text: headline, characters per line × lines (total) | 17 × 3 (43) | 28 × 1 (28) | 13 × 4 (44) | 21 × 2 (35) |
+| `L.body` | text: body | 60 × 3 (153) | 74 × 2 (125) | 35 × 4 (119) | 35 × 2 (59) |
+| `L.list_items` | list: rows, items plus group headings | 28 (2 columns × 14) | 12 (2 × 6) | 14 | 6 |
+| `L.list_item` | list: item text | 25 | 25 | 25 | 25 |
+| `L.agenda_events` | agenda: events (days shown) | 20: hero + 10 a day (today, tomorrow) | 10: 5 a day (today, tomorrow) | 12 (today, tomorrow) | 6 (today) |
+| `L.event_title` | agenda: event title (23 on the "now" row) | 27; hero 22 | 27 | 27 | 27 |
+| `L.digest_items` | digest: items | 7 | 3 | 6 | 3 |
+| `L.digest_text` | digest: the one-liner (`summary` in eink.md) | 50 | 73 | 34 | 34 |
+| `L.digest_source` | digest: source tag (caps) | 8 | 8 | 8 | 8 |
+| `L.digest_sender` | digest: sender (new, see below) | 40 | 40 | 24 | 24 |
+| `L.metrics` | metrics: tiles | 6 (3 × 2) | 3 | 4 | 2 |
+| `L.metric_label` | metrics: label (caps) | 20 | 20 | 16 | 14 |
+| `L.metric_value` | metrics: value after compaction (12,900 → "12.9k") | 6 | 6 | 4 | 4 |
+| `L.metric_unit` | metrics: unit | 3 | 3 | 3 | 3 |
+| `L.metric_delta` | metrics: delta text ("▲ 12% vs yesterday") | 28 | 28 | 18 | 18 |
+| `L.chart_points` | chart: points or rows, by form | sparkline 7–90 | bar 14; heatmap 53 weeks | top-N 12 rows | sparkline 7–60; bar 7; top-N 5 rows; heatmap 26 weeks |
+| `L.chart_label` | chart: labels | n/a | bar x 1 | top-N 24 | bar x 3; top-N 24 |
 
-The server knows which slots show each key (from the published dashboard), so warnings are specific. For
-example: "screen `morning`, slot 3 (quadrant) shows N of 7 items".
+- **Chart forms exist only at their designed sizes.**
+
+  | Form | Designed sizes |
+  |---|---|
+  | sparkline | quadrant, full |
+  | bar | quadrant, half-h |
+  | top-N (`hbar`) | quadrant, half-v |
+  | heatmap | quadrant, half-h |
+
+  - The form is in the payload, not the slot. So a chart whose form isn't drawn for its
+    slot gets a warning on write and on `place_widget`, and renders a "not designed for
+    this size" placeholder.
+  - Whether to design the rest is e-ink open question 7.
+  - Charts are single-series in the mockups, so `L.chart_series` is 1 for now.
+- **Fields to align in M1.**
+  - The mockups show three fields v1 lacks: a digest `sender` (separate from the source
+    tag), list group headings, and a metrics `footnote` (28 / 28 / 20 / 20). M1 adds them
+    as optional fields.
+  - They don't draw two fields v1 has: the agenda event `location` and the digest
+    `summary` line. M1 drops those unless the e-ink design adds them.
+- **The header shows the writer's source name, cut to 12.** Sources get an optional
+  `label` (at most 12 characters) for it.
+- **Times are formatted by the server** from timestamps: list due ("10:00", "Fri"), agenda
+  "HH:MM" or "all day", digest at most 5 characters.
 
 ### 2.3 Payloads, version 1
 
@@ -508,17 +566,17 @@ type AgendaV1 = {
     title: string;                // ≤ L.event_title
     start: DateOrDateTime;        // a date alone = all-day
     end?: DateOrDateTime;
-    location?: string;            // ≤ L.event_location
+    location?: string;            // not drawn on the panel yet (§2.2)
     status?: "confirmed" | "tentative" | "cancelled";
   }[];
 };
 
 type DigestV1 = {
   title?: string;
-  summary?: string;               // ≤ L.digest_summary, one line above the items
+  summary?: string;               // one line above the items; not drawn on the panel yet (§2.2)
   total?: number;                 // e.g. 23 unread when items holds the top 5
   items: {                        // 0..L.digest_items
-    source: string;               // ≤ L.digest_source: sender, feed or site
+    source: string;               // ≤ L.digest_source: the tag, e.g. "MAIL" or "NEWS"
     text: string;                 // ≤ L.digest_text: the one-liner
     priority?: Priority;
     at?: DateTime;
@@ -535,7 +593,7 @@ type MetricsV1 = {
     unit?: string;                // ≤ L.metric_unit: "%", "GB", "ms"
     precision?: 0 | 1 | 2 | 3;    // decimals shown
     delta?: number;               // change against the previous period, same unit
-    delta_label?: string;         // ≤ L.metric_label: "vs yesterday"
+    delta_label?: string;         // "vs yesterday"; with the delta, ≤ L.metric_delta
     good?: "up" | "down";         // default "up"; sets arrow emphasis and threshold direction
     warn_at?: number;             // crossing it in the bad direction → warn
     alert_at?: number;            // → alert
@@ -561,20 +619,21 @@ Here is how the zod side looks, using `list` as the example:
 
 ```ts
 const ListItem = z.strictObject({
-  text: text(L.list_item),          // helper: NFC, trim, control chars, grapheme count → code "too_long"
+  text: text(),                     // helper: NFC, trim, control chars; hard cap 500 graphemes
   done: z.boolean().optional(),
   due: dateOrDateTime.optional(),
   priority: priority.optional(),
 });
 export const ListV1 = z.strictObject({
-  title: text(L.title).optional(),
-  items: z.array(ListItem).max(L.list_items),
+  title: text().optional(),
+  items: z.array(ListItem).max(100),   // hard cap; soft limits are checked per slot afterwards
   hide_done: z.boolean().optional(),
 });
 export default defineKind({
   kind: "list",
   description: "Reminders and todos, with an optional due time and done flag.",
   versions: { 1: ListV1 },
+  soft: { "/title": L.title, "/items": L.list_items, "/items/*/text": L.list_item },  // §2.2, per slot size
   upgrades: {},                     // e.g. { 1: (v1) => v2 } once v2 exists
   rows: listFromRows,               // M5
 });
@@ -653,7 +712,7 @@ prefix keeps ours apart from them.
 
   If you want to approve every change, give agents `dashboard:edit` without `publish`
   and publish with `cli dashboard publish` (later, the settings page).
-- **Token management** is a CLI, run with
+- **Token management** is a CLI in `apps/server` (`src/cli.ts`), run with
   `docker compose exec app node dist/cli.js token <create|list|rotate|revoke> <name>`.
   - `create` and `rotate` print the token once.
   - Options: `--scopes widgets:write,dashboard:edit` and
@@ -737,7 +796,7 @@ Content-Type: application/problem+json
   "status": 422,
   "errors": [
     { "path": "/payload/items/3/text", "code": "too_long",
-      "message": "Must be at most 60 characters; got 84.", "limit": 60, "actual": 84 },
+      "message": "Must be at most 500 characters; got 812.", "limit": 500, "actual": 812 },
     { "path": "/payload/items/5/due", "code": "invalid_date",
       "message": "Must be an ISO 8601 date (2026-12-11) or a date-time with an offset." },
     { "path": "/payload/color", "code": "unknown_field",
@@ -820,19 +879,21 @@ unknown tools stay JSON-RPC errors.
 | `save_query_widget` *(M5)* | `{ key, kind, sql, static?, refresh?, place?: {screen, slot} }` | `{ key, depends_on, revision, placed, warnings[] }` | idempotent |
 
 Tool descriptions double as guidance for the agent, for example: "Keep text short. The
-limits are in list_widget_kinds. If you get too_long, shorten that field and call again."
-The OpenBot skill (M4) repeats this guidance with examples.
+limits per slot size are in list_widget_kinds. If the result has clipped warnings, shorten
+those fields and write again."
+The OpenBot skill (M4, `integrations/openbot`) repeats this guidance with examples.
 
 ### 4.4 Dashboard authoring (B20, B26, B27)
 
 Agents can build the dashboard, not just feed it.
 
 **Defined once, reachable two ways.** Each operation is defined once in
-`src/dashboard/operations.ts`: name, scope, zod input and output, handler.
+`apps/server/src/lib/dashboard/operations.ts`: name, scope, zod input and output,
+handler.
 
 - The MCP tools and the HTTP routes are both generated from that table, and a test checks
   that every operation is reachable both ways.
-- So a later settings page uses exactly the routes an agent's tools use, and
+- So the later settings UI (`apps/web`) uses exactly the routes an agent's tools use, and
   `/openapi.json` describes them (§3.1).
 - Every edit returns `{revision, summary, warnings[]}`.
 - Every edit accepts `base_revision`, which gives 409 if the draft has moved on.
@@ -984,7 +1045,7 @@ It never loses one.
 
 | Trigger | What we would use |
 |---|---|
-| Render jobs spread across separate containers (a renderer service apart from the app) | A Postgres-backed queue: **pg-boss** or **graphile-worker** (both Node; graphile-worker also wakes on LISTEN), or our own table drained with `select … for update skip locked` |
+| Several renderer containers pulling work. One `apps/renderer` sidecar, called by the server's scheduler, needs no queue. | A Postgres-backed queue: **pg-boss** or **graphile-worker** (both Node; graphile-worker also wakes on LISTEN), or our own table drained with `select … for update skip locked` |
 | Outgoing webhooks or other side effects that need retries, backoff and a dead-letter list | The same |
 | Several app instances behind a load balancer | Nothing new: each instance LISTENs. Jobs that must run once (retention, query re-runs) take an advisory lock, as the migration runner already does. |
 | Leaving Postgres as the hub, or cross-site fan-out | Only then NATS (JetStream) or Redis Streams; Kafka last |
@@ -1260,16 +1321,20 @@ interface Renderer { render(input: RenderInput): Promise<RenderResult>; }
 - **What the input hash covers:**
   - the renderer version and the screen's definition in that revision: layout, slots, palette;
   - for each slot, the key, `revision` and stale state;
-  - the "as of HH:MM" stamp (§8.3); panel text has no relative times, so nothing else
-    depends on the clock;
+  - the "as of HH:MM" stamp (§8.3). Panel text has no relative times, so nothing else
+    depends on the clock. If relative age buckets win (§11, question 10), their text joins
+    the hash.
   - the date if the screen shows one;
   - the device profile.
 - **Caching in two levels.** The input hash skips Chromium when nothing visible changed.
   The image hash becomes the device `filename` (§8.2), so identical bytes never cause a
   redraw.
+- **Where it runs.** The renderer is `apps/renderer`, a headless Chrome sidecar. The
+  server's render scheduler calls it through this interface. How it drives Chrome is the
+  renderer's own design.
 - **Render mode.** The renderer loads
   `/render/screens/{screen}?w=800&h=480&palette=bw&at=<iso>`. That URL serves a static
-  page with no SSE, no animation, local fonts and no requests outside the app's origin.
+  page with no SSE, no animation, local fonts and no requests outside the server's origin.
   The renderer blocks every other request.
 - **Size check.** The PNG must fit `maxBytes`.
   - A 1-bit 800x480 image is 48,000 bytes uncompressed, so it always fits.
@@ -1407,7 +1472,8 @@ the panel never wakes into a render.
 - **Absolute times only on the panel.** Write "09:30" or "due 18:00", never "in 12 min"
   or "2h ago". An image stays up for a whole interval, and relative text goes wrong while
   it hangs there. The per-widget freshness label on the panel becomes "updated 07:05".
-  The live browser page may keep relative times.
+  The live browser page may keep relative times. **Open:** this conflicts with the e-ink
+  mockups (§11, question 10).
 - **Every screen shows an "as of HH:MM" stamp** with the render time.
   - A screen re-renders when something visible changes, or when its stamp would be more
     than 1 hour old. So a quiet screen costs one extra redraw an hour.
@@ -1655,9 +1721,22 @@ private.
    each publish yourself (`cli dashboard publish` now, the settings page later)?
 7. **Device setup (B22).** Open setup for listed MACs, or a pairing window you start from
    the CLI?
-8. **Text limits (§2.2).** These are waiting on the mockups. Also, should emoji be
-   allowed? It depends on font coverage on a 1-bit panel; the e-ink design decides.
+8. **Emoji and non-Latin text (§2.2).** This depends on font coverage on a 1-bit panel.
+   It is the e-ink design's open question 8.
 9. **Timezone.** Is one global `timezone` enough, or do you want it per screen?
+10. **Relative or absolute ages on the panel?** This is a conflict between the two docs.
+    - The e-ink mockups show "updated 6m ago" and "! STALE · 9h ago" in coarse buckets,
+      and e-ink open question 1 recommends buckets.
+    - §8.3 says absolute times only ("updated 07:05"). A panel image stays up for 15 to 30
+      minutes, so "6m ago" can be wrong by that much.
+
+    | Option | For | Against |
+    |---|---|---|
+    | Absolute times ("updated 07:05", "! STALE · since 22:10") | Never wrong; no re-renders for ticking labels | Takes a moment of arithmetic to read |
+    | Coarse buckets, as in the mockups | Easiest to read at a glance | A re-render at each bucket change; off by up to one refresh interval |
+    | Mixed: absolute under an hour, buckets from 1h up | "9h ago" barely changes in 30 minutes | Two formats to learn |
+
+    I lean to mixed: it keeps the mockups' look for stale data, where it matters most.
 
 [mcp-http]: https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http
 [mcp-auth]: https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization
